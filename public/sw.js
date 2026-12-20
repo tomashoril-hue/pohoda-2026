@@ -1,6 +1,7 @@
-const CACHE_VERSION = 'pohoda-pass-offline-v10'
+const CACHE_VERSION = 'pohoda-pass-offline-v11'
 const APP_SHELL_CACHE = `${CACHE_VERSION}-shell`
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`
+const NETWORK_RESPONSE_TIMEOUT_MS = 3000
 
 const OFFLINE_START_PATHS = ['/', '/login']
 const OFFLINE_AUTH_FALLBACK_PATHS = [
@@ -119,7 +120,7 @@ async function handleNavigation(request) {
   const requestUrl = new URL(request.url)
 
   try {
-    const response = await fetch(request)
+    const response = await fetchWithTimeout(request)
 
     if (response && response.ok) {
       const cache = await caches.open(RUNTIME_CACHE)
@@ -151,7 +152,7 @@ async function handleNavigation(request) {
 
 async function handleNavigationDataRequest(request, url) {
   try {
-    return await fetch(request)
+    return await fetchWithTimeout(request)
   } catch {
     const cachedPage = await findCachedNavigationByPath([url.pathname])
     if (cachedPage) {
@@ -164,6 +165,17 @@ async function handleNavigationDataRequest(request, url) {
     }
 
     return new Response('', { status: 503 })
+  }
+}
+
+async function fetchWithTimeout(request) {
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), NETWORK_RESPONSE_TIMEOUT_MS)
+
+  try {
+    return await fetch(request, { signal: controller.signal })
+  } finally {
+    clearTimeout(timeoutId)
   }
 }
 

@@ -430,6 +430,24 @@ function offlineResultToScanItem(result: OfflineIssueScanResult, typJedla: Meal)
   }
 }
 
+const ONLINE_SCAN_TIMEOUT_MS = 2200
+const NETWORK_RECOVERY_TIMEOUT_MS = 1800
+const NETWORK_RECOVERY_INITIAL_DELAY_MS = 15000
+const NETWORK_RECOVERY_MAX_DELAY_MS = 60000
+
+async function fetchJsonWithTimeout(input: RequestInfo | URL, init: RequestInit, timeoutMs: number) {
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs)
+
+  try {
+    const response = await fetch(input, { ...init, signal: controller.signal })
+    const data = await response.json().catch(() => null)
+    return { response, data }
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
+}
+
 export default function VydajStravyClient({
   actorName,
   initialDate,
@@ -463,6 +481,10 @@ export default function VydajStravyClient({
   const typJedlaRef = useRef<Meal>(initialMeal === 'VECERA' ? 'VECERA' : 'OBED')
   const offlineSyncingRef = useRef(false)
   const offlineSnapshotDownloadRef = useRef(false)
+  const recoverNetworkRef = useRef<() => void>(() => undefined)
+  const networkRecoveryTimerRef = useRef<number | null>(null)
+  const networkRecoveryInFlightRef = useRef(false)
+  const networkRecoveryDelayRef = useRef(NETWORK_RECOVERY_INITIAL_DELAY_MS)
   const submitQrRef = useRef<((manualValue?: string, issueAction?: 'INDIVIDUAL' | 'BULK', bulkIssueId?: string) => Promise<void>) | null>(null)
   const refreshPrintListRef = useRef<((overrides?: { search?: string; page?: number; pageSize?: number; scope?: 'MINE' | 'ALL' }) => Promise<void>) | null>(null)
   const printSearchRef = useRef('')
@@ -518,7 +540,7 @@ export default function VydajStravyClient({
   const [reportMessage, setReportMessage] = useState('')
   const [reportMessageType, setReportMessageType] = useState<Tone>('success')
   const [issueDecision, setIssueDecision] = useState<IssueDecision | null>(null)
-  const [online, setOnline] = useState(true)
+  const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine)
   const [offlineNotice, setOfflineNotice] = useState('')
   const [, setOfflineSyncing] = useState(false)
   const [offlineSnapshotLoading, setOfflineSnapshotLoading] = useState(false)
@@ -1126,12 +1148,11 @@ export default function VydajStravyClient({
 
       setOfflineNotice('Synchronizujem offline výdaje.')
 
-      const response = await fetch('/api/offline/sync', {
+      const { response, data } = await fetchJsonWithTimeout('/api/offline/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ events })
-      })
-      const data = await response.json().catch(() => null)
+      }, NETWORK_RECOVERY_TIMEOUT_MS * 6)
 
       if (!response.ok) {
         throw new Error(data?.error || 'Synchronizácia offline výdajov zlyhala.')
@@ -1188,11 +1209,10 @@ export default function VydajStravyClient({
             since: latestMatchingSnapshot.preparedAt,
             snapshotId: latestMatchingSnapshot.snapshotId
           })
-          const deltaResponse = await fetch(`/api/offline/snapshot/delta?${deltaParams.toString()}`, {
+          const { response: deltaResponse, data: deltaData } = await fetchJsonWithTimeout(`/api/offline/snapshot/delta?${deltaParams.toString()}`, {
             method: 'GET',
             cache: 'no-store'
-          })
-          const deltaData = await deltaResponse.json().catch(() => null)
+          }, NETWORK_RECOVERY_TIMEOUT_MS * 6)
 
           if (deltaResponse.ok && deltaData?.ok && deltaData.mode === 'no_changes') {
             const time = new Intl.DateTimeFormat('sk-SK', {
@@ -1237,11 +1257,10 @@ export default function VydajStravyClient({
         issueLocation: 'Hlavné výdajné miesto',
         deviceId
       })
-      const response = await fetch(`/api/offline/snapshot?${params.toString()}`, {
+      const { response, data } = await fetchJsonWithTimeout(`/api/offline/snapshot?${params.toString()}`, {
         method: 'GET',
         cache: 'no-store'
-      })
-      const data = await response.json().catch(() => null)
+      }, NETWORK_RECOVERY_TIMEOUT_MS * 6)
 
       if (!response.ok) {
         throw new Error(data?.error || 'Offline dáta sa nepodarilo obnoviť.')
@@ -1273,11 +1292,63 @@ export default function VydajStravyClient({
   useEffect(() => {
     if (typeof navigator === 'undefined') return
 
+    const clearNetworkRecoveryTimer = () => {
+      if (networkRecoveryTimerRef.current !== null) {
+        window.clearTimeout(networkRecoveryTimerRef.current)
+        networkRecoveryTimerRef.current = null
+      }
+    }
+
+    const recoverNetwork = () => {
+      if (!navigator.onLine || networkRecoveryInFlightRef.current) return
+
+      networkRecoveryInFlightRef.current = true
+
+      void (async () => {
+        try {
+          const { response, data } = await fetchJsonWithTimeout('/api/offline/health', {
+            method: 'GET',
+            cache: 'no-store'
+          }, NETWORK_RECOVERY_TIMEOUT_MS)
+
+          if (!response.ok || !data?.ok) {
+            throw new Error(data?.error || 'Pripojenie nie je pripravené.')
+          }
+
+          networkRecoveryDelayRef.current = NETWORK_RECOVERY_INITIAL_DELAY_MS
+          setOnline(true)
+          setOfflineNotice('')
+          void syncPendingOfflineEventsInBackground()
+          void downloadOfflineSnapshotInBackground('auto')
+        } catch {
+          setOnline(false)
+          if (navigator.onLine && networkRecoveryTimerRef.current === null) {
+            const retryDelay = networkRecoveryDelayRef.current
+            networkRecoveryDelayRef.current = Math.min(
+              retryDelay * 2,
+              NETWORK_RECOVERY_MAX_DELAY_MS
+            )
+            networkRecoveryTimerRef.current = window.setTimeout(() => {
+              networkRecoveryTimerRef.current = null
+              recoverNetwork()
+            }, retryDelay)
+          }
+        } finally {
+          networkRecoveryInFlightRef.current = false
+        }
+      })
+    }
+
+    recoverNetworkRef.current = recoverNetwork
+
     const handleOnline = () => {
-      setOnline(true)
-      void syncPendingOfflineEventsInBackground()
+      setOnline(false)
+      setOfflineNotice('Pripojenie sa overuje. Výdaj môže použiť uložené offline dáta.')
+      recoverNetwork()
     }
     const handleOffline = () => {
+      clearNetworkRecoveryTimer()
+      networkRecoveryDelayRef.current = NETWORK_RECOVERY_INITIAL_DELAY_MS
       setOnline(false)
       setOfflineNotice('Offline režim. Výdaj používa dáta uložené v tomto zariadení.')
     }
@@ -1291,6 +1362,8 @@ export default function VydajStravyClient({
     window.addEventListener('offline', handleOffline)
 
     return () => {
+      clearNetworkRecoveryTimer()
+      recoverNetworkRef.current = () => undefined
       window.removeEventListener('online', handleOnline)
       window.removeEventListener('offline', handleOffline)
     }
@@ -1430,6 +1503,72 @@ export default function VydajStravyClient({
     }
   }, [datum, typJedla, fullMode])
 
+  const issueFromOfflineSnapshot = async ({
+    qrCode,
+    issueAction,
+    bulkIssueId,
+    mealDate,
+    mealType
+  }: {
+    qrCode: string
+    issueAction?: 'INDIVIDUAL' | 'BULK'
+    bulkIssueId?: string
+    mealDate: string
+    mealType: Meal
+  }) => {
+    const offlineResult = await processOfflineIssueQr({
+      qrCode,
+      issueAction,
+      bulkIssueId,
+      mealDate,
+      mealType
+    })
+
+    if (offlineResult.decision) {
+      decisionOpenRef.current = true
+      triggerScanFlash('warning')
+      setIssueDecision({
+        qrCode: offlineResult.decision.qrCode,
+        personName: offlineResult.decision.personName,
+        email: '',
+        choice: offlineResult.decision.choice,
+        individual: offlineResult.decision.individual,
+        bulkIssues: offlineResult.decision.bulkIssues.map(issue => ({
+          id: issue.id,
+          groupId: '',
+          groupName: issue.groupName,
+          count: issue.count,
+          summary: { ...issue.summary, NEZADANE: 0 },
+          includesScannedPerson: issue.includesScannedPerson
+        }))
+      })
+      setQrValue('')
+      setOfflineNotice('Offline režim. Výdaj sa ukladá lokálne v zariadení.')
+      return
+    }
+
+    const item = offlineResultToScanItem(offlineResult, mealType)
+    addHistory(item)
+
+    if (offlineResult.ok) {
+      const issuedCount = Math.max(1, Number(offlineResult.issuedCount || 1))
+      triggerScanFlash('success')
+      playBeep('ok')
+      setSuccessCount(prev => prev + issuedCount)
+      setOfflineNotice('Offline výdaj uložený v zariadení. Po návrate internetu sa zosynchronizuje.')
+    } else {
+      triggerScanFlash('error')
+      playBeep('error')
+      setErrorCount(prev => prev + 1)
+      setOfflineNotice(offlineResult.status === 'NO_OFFLINE_DATA'
+        ? 'Offline dáta pre výdaj nie sú pripravené. Najprv ich stiahni v Offline režime.'
+        : 'Offline režim. Výdaj používa dáta uložené v tomto zariadení.'
+      )
+    }
+
+    setQrValue('')
+  }
+
   const submitQr = async (
     manualValue?: string,
     issueAction?: 'INDIVIDUAL' | 'BULK',
@@ -1443,64 +1582,24 @@ export default function VydajStravyClient({
 
     busyRef.current = true
     setLoading(true)
+    let onlineScanAttempted = false
 
     try {
       const shouldUseOffline = typeof navigator !== 'undefined' && (!navigator.onLine || !online)
 
       if (shouldUseOffline) {
-        const offlineResult = await processOfflineIssueQr({
+        await issueFromOfflineSnapshot({
           qrCode: cleanQr,
           issueAction,
-          bulkIssueId
+          bulkIssueId,
+          mealDate: currentDatum,
+          mealType: currentTypJedla
         })
-
-        if (offlineResult.decision) {
-          decisionOpenRef.current = true
-          triggerScanFlash('warning')
-          setIssueDecision({
-            qrCode: offlineResult.decision.qrCode,
-            personName: offlineResult.decision.personName,
-            email: '',
-            choice: offlineResult.decision.choice,
-            individual: offlineResult.decision.individual,
-            bulkIssues: offlineResult.decision.bulkIssues.map(issue => ({
-              id: issue.id,
-              groupId: '',
-              groupName: issue.groupName,
-              count: issue.count,
-              summary: { ...issue.summary, NEZADANE: 0 },
-              includesScannedPerson: issue.includesScannedPerson
-            }))
-          })
-          setQrValue('')
-          setOfflineNotice('Offline režim. Výdaj sa ukladá lokálne v zariadení.')
-          return
-        }
-
-        const item = offlineResultToScanItem(offlineResult, currentTypJedla)
-        addHistory(item)
-
-        if (offlineResult.ok) {
-          const issuedCount = Math.max(1, Number(offlineResult.issuedCount || 1))
-          triggerScanFlash('success')
-          playBeep('ok')
-          setSuccessCount(prev => prev + issuedCount)
-          setOfflineNotice('Offline výdaj uložený v zariadení. Po návrate internetu sa zosynchronizuje.')
-        } else {
-          triggerScanFlash('error')
-          playBeep('error')
-          setErrorCount(prev => prev + 1)
-          setOfflineNotice(offlineResult.status === 'NO_OFFLINE_DATA'
-            ? 'Offline dáta pre výdaj nie sú pripravené. Najprv ich stiahni v Offline režime.'
-            : 'Offline režim. Výdaj používa dáta uložené v tomto zariadení.'
-          )
-        }
-
-        setQrValue('')
         return
       }
 
-      const res = await fetch('/api/vydaj-stravy/scan', {
+      onlineScanAttempted = true
+      const { response: res, data: json } = await fetchJsonWithTimeout('/api/vydaj-stravy/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1510,9 +1609,11 @@ export default function VydajStravyClient({
           issueAction,
           bulkIssueId
         })
-      })
+      }, ONLINE_SCAN_TIMEOUT_MS)
 
-      const json = await res.json().catch(() => ({}))
+      if (res.status >= 500) {
+        throw new Error(json?.error || 'Server výdaja je dočasne nedostupný.')
+      }
 
       if (json.status === 'ISSUE_DECISION_REQUIRED') {
         decisionOpenRef.current = true
@@ -1592,23 +1693,45 @@ export default function VydajStravyClient({
 
       setQrValue('')
     } catch (err: any) {
-      triggerScanFlash('error')
-      playBeep('error')
-      setErrorCount(prev => prev + 1)
-      addHistory({
-        id: `${Date.now()}-error`,
-        typJedla: currentTypJedla,
-        status: 'ERROR',
-        tone: 'error',
-        message: err?.message || 'Chyba spojenia so serverom.',
-        personName: '',
-        email: '',
-        choice: '',
-        method: '',
-        groupName: '',
-        issuedId: '',
-        issuedAt: new Date().toISOString()
-      })
+      if (onlineScanAttempted && typeof navigator !== 'undefined' && navigator.onLine) {
+        setOnline(false)
+        setOfflineNotice('Pripojenie je pomalé alebo nedostupné. Výdaj pokračuje z uložených offline dát.')
+        recoverNetworkRef.current()
+
+        await issueFromOfflineSnapshot({
+          qrCode: cleanQr,
+          issueAction,
+          bulkIssueId,
+          mealDate: currentDatum,
+          mealType: currentTypJedla
+        })
+      } else if (onlineScanAttempted) {
+        await issueFromOfflineSnapshot({
+          qrCode: cleanQr,
+          issueAction,
+          bulkIssueId,
+          mealDate: currentDatum,
+          mealType: currentTypJedla
+        })
+      } else {
+        triggerScanFlash('error')
+        playBeep('error')
+        setErrorCount(prev => prev + 1)
+        addHistory({
+          id: `${Date.now()}-error`,
+          typJedla: currentTypJedla,
+          status: 'ERROR',
+          tone: 'error',
+          message: err?.message || 'Chyba pri offline výdaji.',
+          personName: '',
+          email: '',
+          choice: '',
+          method: '',
+          groupName: '',
+          issuedId: '',
+          issuedAt: new Date().toISOString()
+        })
+      }
     } finally {
       busyRef.current = false
       setLoading(false)

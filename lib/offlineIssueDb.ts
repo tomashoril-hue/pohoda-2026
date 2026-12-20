@@ -324,12 +324,21 @@ function estimateJsonSizeBytes(value: unknown) {
   return new TextEncoder().encode(JSON.stringify(value)).length
 }
 
-async function getLatestSnapshotFromDb(db: IDBDatabase) {
+async function getLatestSnapshotFromDb(
+  db: IDBDatabase,
+  mealDate?: string,
+  mealType?: OfflineSnapshot['mealType']
+) {
   const snapshots = await requestToPromise<OfflineSnapshot[]>(
     db.transaction(STORES.snapshots, 'readonly').objectStore(STORES.snapshots).getAll()
   )
 
   return snapshots
+    .filter(snapshot => {
+      if (mealDate && snapshot.mealDate !== mealDate) return false
+      if (mealType && snapshot.mealType !== mealType) return false
+      return true
+    })
     .slice()
     .sort((a, b) => b.preparedAt.localeCompare(a.preparedAt))[0] || null
 }
@@ -380,11 +389,17 @@ function makeIssueEventId() {
 export async function processOfflineIssueQr({
   qrCode,
   issueAction,
-  bulkIssueId
+  bulkIssueId,
+  mealDate,
+  mealType,
+  offlineEventId
 }: {
   qrCode: string
   issueAction?: 'INDIVIDUAL' | 'BULK'
   bulkIssueId?: string
+  mealDate?: string
+  mealType?: OfflineSnapshot['mealType']
+  offlineEventId?: string
 }): Promise<OfflineIssueScanResult> {
   const cleanQr = String(qrCode || '').trim()
   if (!cleanQr) {
@@ -392,7 +407,7 @@ export async function processOfflineIssueQr({
   }
 
   const db = await openOfflineIssueDb()
-  const snapshot = await getLatestSnapshotFromDb(db)
+  const snapshot = await getLatestSnapshotFromDb(db, mealDate, mealType)
 
   if (!snapshot) {
     return { ok: false, status: 'NO_OFFLINE_DATA', tone: 'error', message: 'Offline dáta nie sú stiahnuté.' }
@@ -458,7 +473,7 @@ export async function processOfflineIssueQr({
       return { ok: false, status: 'ALREADY_ISSUED', tone: 'error', message: 'Skupinový výdaj už nemá žiadne vydateľné položky.' }
     }
 
-    const eventId = makeIssueEventId()
+    const eventId = offlineEventId || makeIssueEventId()
     const issuedPersonIds = Array.from(new Set(rowsToIssue.map(row => row.personId)))
     const now = new Date().toISOString()
     const writeTx = db.transaction([STORES.entitlements, STORES.events], 'readwrite')
@@ -525,7 +540,7 @@ export async function processOfflineIssueQr({
     return { ok: false, status: 'ALREADY_ISSUED', tone: 'error', message: 'Už vydané', personName: scannedName, choice: individual.choice }
   }
 
-  const eventId = makeIssueEventId()
+  const eventId = offlineEventId || makeIssueEventId()
   const now = new Date().toISOString()
   const registrationGroupEntitlement = personEntitlements.find(row => {
     return row.mode === 'GROUP_ISSUE' && row.entitlementStatus === 'VALID' && row.issueId

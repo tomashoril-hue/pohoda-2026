@@ -2,7 +2,7 @@
 
 import { useEffect } from 'react'
 
-const OFFLINE_READY_VERSION = 'v10'
+const OFFLINE_READY_VERSION = 'v11'
 const RUNTIME_CACHE = `pohoda-pass-offline-${OFFLINE_READY_VERSION}-runtime`
 const SW_RELOAD_KEY = `pohoda-sw-controller-reload-${OFFLINE_READY_VERSION}`
 

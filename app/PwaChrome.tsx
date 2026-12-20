@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 const refreshThreshold = 72
 const maxPullDistance = 104
 const disablePullRefreshClass = 'pwa-disable-pull-refresh'
-const offlineReadyVersion = 'v10'
+const offlineReadyVersion = 'v11'
 const offlineReadyRoutes = new Set([
   '/dashboard',
   '/dashboard/qr',
