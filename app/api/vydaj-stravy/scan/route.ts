@@ -731,8 +731,10 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    const access = await issuerAccess(actor.id)
-    const legacyBulkIssueEnabled = await getLegacyBulkIssueEnabled()
+    const [access, legacyBulkIssueEnabled] = await Promise.all([
+      issuerAccess(actor.id),
+      getLegacyBulkIssueEnabled()
+    ])
     markPhase('accessMs')
 
     if (!access.canUse) {
@@ -947,11 +949,13 @@ export async function POST(req: NextRequest) {
       }, { status: 403 })
     }
 
-    const activeRegistrationGroup = await loadActiveRegistrationGroupForUser(
-      targetUserId,
-      clean(profile.registration_group_id),
-      datum
-    )
+    const activeRegistrationGroup = typJedla === 'VECERA'
+      ? await loadActiveRegistrationGroupForUser(
+        targetUserId,
+        clean(profile.registration_group_id),
+        datum
+      )
+      : null
     const scannedPersonNeedsProductionVillageDinnerDevice =
       typJedla === 'VECERA' && isProductionVillageDinnerGroup(activeRegistrationGroup)
 
