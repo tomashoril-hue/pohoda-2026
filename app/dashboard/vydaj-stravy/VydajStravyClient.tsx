@@ -431,7 +431,7 @@ function offlineResultToScanItem(result: OfflineIssueScanResult, typJedla: Meal)
 }
 
 const ONLINE_SCAN_TIMEOUT_MS = 2200
-const NETWORK_RECOVERY_TIMEOUT_MS = 1800
+const NETWORK_RECOVERY_TIMEOUT_MS = 3000
 const NETWORK_RECOVERY_INITIAL_DELAY_MS = 15000
 const NETWORK_RECOVERY_MAX_DELAY_MS = 60000
 
@@ -1315,6 +1315,9 @@ export default function VydajStravyClient({
             throw new Error(data?.error || 'Pripojenie nie je pripravené.')
           }
 
+          if (!navigator.onLine) throw new Error('Zariadenie je stále offline.')
+
+          clearNetworkRecoveryTimer()
           networkRecoveryDelayRef.current = NETWORK_RECOVERY_INITIAL_DELAY_MS
           setOnline(true)
           setOfflineNotice('')
@@ -1352,6 +1355,10 @@ export default function VydajStravyClient({
       setOnline(false)
       setOfflineNotice('Offline režim. Výdaj používa dáta uložené v tomto zariadení.')
     }
+    const handleResume = () => {
+      if (document.visibilityState !== 'visible' || !navigator.onLine) return
+      recoverNetwork()
+    }
 
     setOnline(navigator.onLine)
     if (navigator.onLine) {
@@ -1360,12 +1367,18 @@ export default function VydajStravyClient({
 
     window.addEventListener('online', handleOnline)
     window.addEventListener('offline', handleOffline)
+    window.addEventListener('focus', handleResume)
+    window.addEventListener('pageshow', handleResume)
+    document.addEventListener('visibilitychange', handleResume)
 
     return () => {
       clearNetworkRecoveryTimer()
       recoverNetworkRef.current = () => undefined
       window.removeEventListener('online', handleOnline)
       window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('focus', handleResume)
+      window.removeEventListener('pageshow', handleResume)
+      document.removeEventListener('visibilitychange', handleResume)
     }
   }, [])
 
@@ -1588,6 +1601,9 @@ export default function VydajStravyClient({
       const shouldUseOffline = typeof navigator !== 'undefined' && (!navigator.onLine || !online)
 
       if (shouldUseOffline) {
+        if (typeof navigator !== 'undefined' && navigator.onLine && !online) {
+          recoverNetworkRef.current()
+        }
         await issueFromOfflineSnapshot({
           qrCode: cleanQr,
           issueAction,
