@@ -1561,9 +1561,9 @@ export default function VydajStravyClient({
     if (cannotVerifyOffline) {
       offlineResult = {
         ...offlineResult,
-        status: 'OFFLINE_UNVERIFIED',
+        status: 'SERVER_TIMEOUT',
         tone: 'warning',
-        message: 'Offline záloha nevie potvrdiť tento QR kód ani nárok. Sken zopakuj po obnovení spojenia.'
+        message: 'Online sken sa nepotvrdil. Skús ho zopakovať.'
       }
     }
 
@@ -1600,9 +1600,9 @@ export default function VydajStravyClient({
       setSuccessCount(prev => prev + issuedCount)
       setOfflineNotice('Offline výdaj uložený v zariadení. Po návrate internetu sa zosynchronizuje.')
     } else {
-      if (offlineResult.status === 'OFFLINE_UNVERIFIED') {
+      if (offlineResult.status === 'SERVER_TIMEOUT') {
         triggerScanFlash('warning')
-        setOfflineNotice('Spojenie sa overuje. Offline záloha nie je úplná, preto nárok nepotvrdila.')
+        setOfflineNotice('')
       } else {
         triggerScanFlash('error')
         playBeep('error')
@@ -1631,28 +1631,14 @@ export default function VydajStravyClient({
     busyRef.current = true
     setLoading(true)
     let onlineScanAttempted = false
+    let onlineResponseReceived = false
     let offlineFallbackAttempted = false
 
     try {
-      let shouldUseOffline = typeof navigator !== 'undefined' && (!navigator.onLine || !online)
-      let networkUncertain = false
-
-      if (shouldUseOffline && navigator.onLine) {
-        const serverAvailable = await probeNetworkRef.current()
-        if (serverAvailable) {
-          shouldUseOffline = false
-          setOnline(true)
-          setOfflineNotice('')
-          void syncPendingOfflineEventsInBackground()
-        } else {
-          networkUncertain = true
-        }
-      }
+      const shouldUseOffline = typeof navigator !== 'undefined' && !navigator.onLine
+      const networkUncertain = false
 
       if (shouldUseOffline) {
-        if (networkUncertain) {
-          recoverNetworkRef.current()
-        }
         offlineFallbackAttempted = true
         await issueFromOfflineSnapshot({
           qrCode: cleanQr,
@@ -1679,10 +1665,6 @@ export default function VydajStravyClient({
           })
         }, ONLINE_SCAN_TIMEOUT_MS)
 
-        if (result.response.status >= 500) {
-          throw new Error(result.data?.error || 'Server výdaja je dočasne nedostupný.')
-        }
-
         return result
       }
 
@@ -1690,39 +1672,30 @@ export default function VydajStravyClient({
 
       try {
         onlineResult = await requestOnlineScan()
+        onlineResponseReceived = true
       } catch {
-        setOnline(false)
-        networkUncertain = typeof navigator !== 'undefined' && navigator.onLine
-
-        if (networkUncertain && await probeNetworkRef.current()) {
-          setOnline(true)
-          setOfflineNotice('')
-          try {
-            onlineResult = await requestOnlineScan()
-          } catch {
-            onlineResult = null
-          }
+        const networkUncertain = typeof navigator !== 'undefined' && navigator.onLine
+        if (networkUncertain) {
+          recoverNetworkRef.current()
         }
 
-        if (!onlineResult) {
-          if (networkUncertain) {
-            setOfflineNotice('Online sken neodpovedal. Skúšam uložené offline dáta.')
-            recoverNetworkRef.current()
-          }
-          offlineFallbackAttempted = true
-          await issueFromOfflineSnapshot({
-            qrCode: cleanQr,
-            issueAction,
-            bulkIssueId,
-            mealDate: currentDatum,
-            mealType: currentTypJedla,
-            networkUncertain
-          })
-          return
-        }
+        offlineFallbackAttempted = true
+        await issueFromOfflineSnapshot({
+          qrCode: cleanQr,
+          issueAction,
+          bulkIssueId,
+          mealDate: currentDatum,
+          mealType: currentTypJedla,
+          networkUncertain
+        })
+        return
       }
 
       if (!onlineResult) throw new Error('Sken sa nepodarilo overiť online ani offline.')
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        setOnline(true)
+        setOfflineNotice('')
+      }
       const { response: res, data: json } = onlineResult
 
       if (json.status === 'ISSUE_DECISION_REQUIRED') {
@@ -1821,9 +1794,7 @@ export default function VydajStravyClient({
           issuedId: '',
           issuedAt: new Date().toISOString()
         })
-      } else if (onlineScanAttempted && typeof navigator !== 'undefined' && navigator.onLine) {
-        setOnline(false)
-        setOfflineNotice('Pripojenie je pomalé alebo nedostupné. Výdaj pokračuje z uložených offline dát.')
+      } else if (onlineScanAttempted && !onlineResponseReceived && typeof navigator !== 'undefined' && navigator.onLine) {
         recoverNetworkRef.current()
 
         await issueFromOfflineSnapshot({
@@ -1834,7 +1805,7 @@ export default function VydajStravyClient({
           mealType: currentTypJedla,
           networkUncertain: true
         })
-      } else if (onlineScanAttempted) {
+      } else if (onlineScanAttempted && !onlineResponseReceived) {
         await issueFromOfflineSnapshot({
           qrCode: cleanQr,
           issueAction,
