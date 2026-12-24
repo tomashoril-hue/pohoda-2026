@@ -142,7 +142,15 @@ function scanJson(
     ...metric
   })
 
-  return NextResponse.json(body, init)
+  const response = NextResponse.json(body, init)
+  const timing = Object.entries(metric)
+    .filter(([key, value]) => key.endsWith('Ms') && typeof value === 'number')
+    .map(([key, value]) => `${key.slice(0, -2)};dur=${Math.max(0, Number(value)).toFixed(1)}`)
+
+  timing.push(`total;dur=${Math.max(0, Date.now() - startedAt).toFixed(1)}`)
+  response.headers.set('Server-Timing', timing.join(', '))
+
+  return response
 }
 
 async function issuerAccess(actorId: string) {
