@@ -13,7 +13,9 @@ import {
   listOfflineSnapshots,
   processOfflineIssueQr,
   recordServerIssuedInOfflineSnapshot,
+  recordServerCancelledInOfflineSnapshot,
   saveOfflineSnapshotPayload,
+  type OfflineServerCancellation,
   type OfflineIssueScanResult
 } from '@/lib/offlineIssueDb'
 
@@ -2005,6 +2007,18 @@ export default function VydajStravyClient({
 
       if (!res.ok || !json.ok) {
         throw new Error(json.error || 'Storno sa nepodarilo.')
+      }
+
+      if (Array.isArray(json.offlineCacheChanges)) {
+        try {
+          await recordServerCancelledInOfflineSnapshot(json.offlineCacheChanges as OfflineServerCancellation[])
+        } catch {
+          setOfflineNotice('Storno je uložené. Offline zálohu sa nepodarilo aktualizovať, obnovujem ju zo servera.')
+          void downloadOfflineSnapshotInBackground('auto')
+        }
+      } else {
+        setOfflineNotice('Storno je uložené. Offline zálohu obnovujem zo servera.')
+        void downloadOfflineSnapshotInBackground('auto')
       }
 
       cancelledIds.push(...idsToCancel)

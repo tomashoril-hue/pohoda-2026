@@ -38,6 +38,13 @@ export type OfflineEntitlement = {
   updatedAt: string
 }
 
+export type OfflineServerCancellation = {
+  userId: string
+  mealDate: string
+  mealType: 'OBED' | 'VECERA'
+  stillIssued: boolean
+}
+
 export type OfflineQrCode = {
   qrCode: string
   snapshotId: string
@@ -695,6 +702,53 @@ export async function recordServerIssuedInOfflineSnapshot({
 
   await txDone(writeTx)
   return true
+}
+
+export async function recordServerCancelledInOfflineSnapshot(changes: OfflineServerCancellation[]) {
+  if (!changes.length) return false
+
+  const db = await openOfflineIssueDb()
+  const changesByMeal = new Map<string, OfflineServerCancellation[]>()
+
+  for (const change of changes) {
+    if (!change.userId || !change.mealDate || !change.mealType) continue
+    const key = `${change.mealDate}:${change.mealType}`
+    changesByMeal.set(key, [...(changesByMeal.get(key) || []), change])
+  }
+
+  let updatedAnySnapshot = false
+
+  for (const mealChanges of changesByMeal.values()) {
+    const firstChange = mealChanges[0]
+    const snapshot = await getLatestSnapshotFromDb(db, firstChange.mealDate, firstChange.mealType)
+    if (!snapshot) continue
+
+    const changesByUserId = new Map(mealChanges.map(change => [change.userId, change]))
+    const entitlements = await getEntitlementsBySnapshot(db, snapshot.snapshotId)
+    const rowsToUpdate = entitlements.filter(row => changesByUserId.has(row.personId))
+    if (!rowsToUpdate.length) continue
+
+    const now = new Date().toISOString()
+    const writeTx = db.transaction(STORES.entitlements, 'readwrite')
+    const entitlementStore = writeTx.objectStore(STORES.entitlements)
+
+    rowsToUpdate.forEach(row => {
+      const change = changesByUserId.get(row.personId)
+      if (!change) return
+
+      entitlementStore.put({
+        ...row,
+        issuedStatus: change.stillIssued ? 'ISSUED' : 'NOT_ISSUED',
+        localIssuedEventId: change.stillIssued ? row.localIssuedEventId || 'server-issued' : '',
+        updatedAt: now
+      })
+    })
+
+    await txDone(writeTx)
+    updatedAnySnapshot = true
+  }
+
+  return updatedAnySnapshot
 }
 
 export async function cancelLastOfflineIssue(): Promise<OfflineIssueScanResult> {

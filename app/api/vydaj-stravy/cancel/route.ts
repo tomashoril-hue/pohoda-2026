@@ -29,7 +29,7 @@ export async function POST(req: NextRequest) {
 
     const { data: issuedMeals, error: issuedMealError } = await supabaseServer
       .from('vydaj_jedal')
-      .select('id, user_id, group_id, hromadny_vydaj_id, registration_group_issue_id, issued_by, status')
+      .select('id, user_id, datum, typ_jedla, group_id, hromadny_vydaj_id, registration_group_issue_id, issued_by, status')
       .in('id', idsToCancel)
 
     if (issuedMealError) {
@@ -111,9 +111,42 @@ export async function POST(req: NextRequest) {
         .in('status', ['BULK_ISSUED', 'INDIVIDUAL_ISSUED'])
     }
 
+    const affectedUsers = Array.from(new Map(
+      issuedMeals.map((row: any) => [`${row.user_id}:${row.datum}:${row.typ_jedla}`, {
+        userId: row.user_id,
+        mealDate: row.datum,
+        mealType: row.typ_jedla
+      }])
+    ).values())
+    const userIds = Array.from(new Set(affectedUsers.map((row: any) => row.userId)))
+    const dates = Array.from(new Set(affectedUsers.map((row: any) => row.mealDate)))
+    const mealTypes = Array.from(new Set(affectedUsers.map((row: any) => row.mealType)))
+    const { data: stillActiveRows, error: activeRowsError } = await supabaseServer
+      .from('vydaj_jedal')
+      .select('user_id, datum, typ_jedla')
+      .eq('status', 'VYDANE')
+      .in('user_id', userIds)
+      .in('datum', dates)
+      .in('typ_jedla', mealTypes)
+
+    if (activeRowsError) {
+      console.error('Failed to check remaining issued meals after cancellation:', activeRowsError.message)
+    }
+
+    const stillActiveKeys = new Set((stillActiveRows || []).map((row: any) => {
+      return `${row.user_id}:${row.datum}:${row.typ_jedla}`
+    }))
+    const offlineCacheChanges = activeRowsError
+      ? null
+      : affectedUsers.map((row: any) => ({
+          ...row,
+          stillIssued: stillActiveKeys.has(`${row.userId}:${row.mealDate}:${row.mealType}`)
+        }))
+
     return NextResponse.json({
       ok: true,
       cancelledCount: idsToCancel.length,
+      offlineCacheChanges,
       message: idsToCancel.length > 1 ? 'Výdaje boli stornované.' : 'Výdaj bol stornovaný.'
     })
   } catch (err: any) {
