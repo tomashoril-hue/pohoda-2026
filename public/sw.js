@@ -1,7 +1,7 @@
 const CACHE_VERSION = 'pohoda-pass-offline-v11'
 const APP_SHELL_CACHE = `${CACHE_VERSION}-shell`
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`
-const NETWORK_RESPONSE_TIMEOUT_MS = 3000
+const NETWORK_RESPONSE_TIMEOUT_MS = 12000
 
 const OFFLINE_START_PATHS = ['/', '/login']
 const OFFLINE_AUTH_FALLBACK_PATHS = [
@@ -129,6 +129,13 @@ async function handleNavigation(request) {
 
     return response
   } catch {
+    if (self.navigator.onLine !== false) {
+      return new Response(inlineConnectionIssueHtml(), {
+        status: 503,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+      })
+    }
+
     if (OFFLINE_START_PATHS.includes(requestUrl.pathname)) {
       const cachedAuthPage = await findCachedNavigationByPath(OFFLINE_AUTH_FALLBACK_PATHS)
       if (cachedAuthPage) return cachedAuthPage
@@ -294,6 +301,31 @@ function inlineOfflineHtml() {
         <a href="">Obnoviť</a>
         <a class="secondary" href="/dashboard">Dashboard</a>
       </div>
+    </section>
+  </body>
+</html>`
+}
+
+function inlineConnectionIssueHtml() {
+  return `<!doctype html>
+<html lang="sk">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>POHODA Pass</title>
+    <style>
+      body{margin:0;min-height:100vh;background:#7417e8;color:#111827;display:grid;place-items:center;padding:18px;font-family:Arial,Helvetica,sans-serif}
+      section{width:min(100%,520px);border:2px solid #000;border-radius:22px;background:#fff;box-shadow:8px 8px 0 #000;padding:22px;display:grid;gap:14px}
+      h1{margin:0;font-size:26px;line-height:1.1;font-weight:900;color:#111827}
+      p{margin:0;color:#374151;font-size:14px;font-weight:700;line-height:1.45}
+      a{min-height:44px;width:fit-content;border:2px solid #000;border-radius:10px;background:#22c55e;color:#052e16;box-shadow:4px 4px 0 #000;display:inline-flex;align-items:center;justify-content:center;padding:0 14px;text-decoration:none;font-size:14px;font-weight:900}
+    </style>
+  </head>
+  <body>
+    <section>
+      <h1>Načítanie trvá dlhšie</h1>
+      <p>Server zatiaľ neodpovedal. Skús stránku obnoviť; aplikácia nie je označená ako offline.</p>
+      <a href="">Obnoviť stránku</a>
     </section>
   </body>
 </html>`
