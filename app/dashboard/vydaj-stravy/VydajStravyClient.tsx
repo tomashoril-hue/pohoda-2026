@@ -431,9 +431,9 @@ function offlineResultToScanItem(result: OfflineIssueScanResult, typJedla: Meal)
 }
 
 const ONLINE_SCAN_TIMEOUT_MS = 2200
-const NETWORK_RECOVERY_TIMEOUT_MS = 3000
-const NETWORK_RECOVERY_INITIAL_DELAY_MS = 15000
-const NETWORK_RECOVERY_MAX_DELAY_MS = 60000
+const NETWORK_RECOVERY_TIMEOUT_MS = 1800
+const NETWORK_RECOVERY_INITIAL_DELAY_MS = 2000
+const NETWORK_RECOVERY_MAX_DELAY_MS = 15000
 
 async function fetchJsonWithTimeout(input: RequestInfo | URL, init: RequestInit, timeoutMs: number) {
   const controller = new AbortController()
@@ -479,7 +479,7 @@ export default function VydajStravyClient({
   const decisionOpenRef = useRef(false)
   const datumRef = useRef(initialDate)
   const typJedlaRef = useRef<Meal>(initialMeal === 'VECERA' ? 'VECERA' : 'OBED')
-  const offlineSyncingRef = useRef(false)
+  const offlineSyncPromiseRef = useRef<Promise<boolean> | null>(null)
   const offlineSnapshotDownloadRef = useRef(false)
   const recoverNetworkRef = useRef<() => void>(() => undefined)
   const networkRecoveryTimerRef = useRef<number | null>(null)
@@ -1135,50 +1135,57 @@ export default function VydajStravyClient({
     }
   }
 
-  const syncPendingOfflineEventsInBackground = async () => {
-    if (offlineSyncingRef.current || typeof navigator === 'undefined' || !navigator.onLine) return
+  const syncPendingOfflineEventsInBackground = () => {
+    if (offlineSyncPromiseRef.current) return offlineSyncPromiseRef.current
+    if (typeof navigator === 'undefined' || !navigator.onLine) return Promise.resolve(false)
 
-    offlineSyncingRef.current = true
     setOfflineSyncing(true)
+    const syncPromise = Promise.resolve().then(async () => {
+      try {
+        const events = await listOfflinePendingEvents()
+        if (events.length === 0) {
+          setOfflineNotice('')
+          return true
+        }
 
-    try {
-      const events = await listOfflinePendingEvents()
-      if (events.length === 0) {
-        setOfflineNotice('')
-        return
+        setOfflineNotice('Synchronizujem offline výdaje.')
+
+        const { response, data } = await fetchJsonWithTimeout('/api/offline/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ events })
+        }, NETWORK_RECOVERY_TIMEOUT_MS * 10)
+
+        if (!response.ok) {
+          throw new Error(data?.error || 'Synchronizácia offline výdajov zlyhala.')
+        }
+
+        await applyOfflineSyncResults(data.results || [])
+        const conflictCount = Number(data.conflictCount || 0)
+        setOfflineNotice(conflictCount > 0
+          ? `Offline synchronizácia hotová, konflikty: ${conflictCount}.`
+          : ''
+        )
+        refreshRecentIssuedInBackground()
+        return true
+      } catch {
+        setOfflineNotice('Offline výdaje ostali uložené v zariadení. Synchronizácia sa zopakuje po pripojení.')
+        return false
+      } finally {
+        if (offlineSyncPromiseRef.current === syncPromise) {
+          offlineSyncPromiseRef.current = null
+        }
+        setOfflineSyncing(false)
       }
-
-      setOfflineNotice('Synchronizujem offline výdaje.')
-
-      const { response, data } = await fetchJsonWithTimeout('/api/offline/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ events })
-      }, NETWORK_RECOVERY_TIMEOUT_MS * 6)
-
-      if (!response.ok) {
-        throw new Error(data?.error || 'Synchronizácia offline výdajov zlyhala.')
-      }
-
-      await applyOfflineSyncResults(data.results || [])
-      const conflictCount = Number(data.conflictCount || 0)
-      setOfflineNotice(conflictCount > 0
-        ? `Offline synchronizácia hotová, konflikty: ${conflictCount}.`
-        : ''
-      )
-      refreshRecentIssuedInBackground()
-    } catch {
-      setOfflineNotice('Offline výdaje ostali uložené v zariadení. Synchronizácia sa zopakuje po pripojení.')
-    } finally {
-      offlineSyncingRef.current = false
-      setOfflineSyncing(false)
-    }
+    })
+    offlineSyncPromiseRef.current = syncPromise
+    return syncPromise
   }
 
-  const downloadOfflineSnapshotInBackground = async (mode: 'auto' | 'manual' = 'auto') => {
-    if (!canPrepareOfflineIssue) return
-    if (offlineSnapshotDownloadRef.current || busyRef.current || decisionOpenRef.current) return
-    if (typeof navigator === 'undefined' || !navigator.onLine) return
+  const downloadOfflineSnapshotInBackground = async (mode: 'auto' | 'manual' = 'auto'): Promise<boolean> => {
+    if (!canPrepareOfflineIssue) return false
+    if (offlineSnapshotDownloadRef.current || busyRef.current || decisionOpenRef.current) return false
+    if (typeof navigator === 'undefined' || !navigator.onLine) return false
 
     offlineSnapshotDownloadRef.current = true
     setOfflineSnapshotLoading(true)
@@ -1190,7 +1197,7 @@ export default function VydajStravyClient({
         const remainingEvents = await listOfflinePendingEvents()
         if (remainingEvents.length > 0) {
           setOfflineNotice('Offline dáta sa neobnovili, lebo v zariadení čakajú neodoslané výdaje.')
-          return
+          return false
         }
       }
 
@@ -1222,7 +1229,7 @@ export default function VydajStravyClient({
               minute: '2-digit'
             }).format(new Date())
             setOfflineNotice(`Offline záloha bez zmien ${time}.`)
-            return
+            return true
           }
 
           if (deltaResponse.ok && deltaData?.ok && deltaData.mode === 'patch') {
@@ -1247,7 +1254,7 @@ export default function VydajStravyClient({
                 ? `Offline zmeny doplnené ${time} · ${changedCount} osôb.`
                 : `Offline zmeny doplnené ${time}.`
               )
-              return
+              return true
             }
           }
         }
@@ -1283,8 +1290,10 @@ export default function VydajStravyClient({
         ? `Offline dáta obnovené ${time}.`
         : `Offline záloha aktuálna ${time}.`
       )
+      return true
     } catch (err: any) {
       setOfflineNotice(err?.message || 'Offline dáta sa nepodarilo obnoviť.')
+      return false
     } finally {
       offlineSnapshotDownloadRef.current = false
       setOfflineSnapshotLoading(false)
@@ -1299,6 +1308,16 @@ export default function VydajStravyClient({
         window.clearTimeout(networkRecoveryTimerRef.current)
         networkRecoveryTimerRef.current = null
       }
+    }
+
+    const scheduleNetworkRecovery = (recoverNetwork: () => void) => {
+      if (!navigator.onLine || networkRecoveryTimerRef.current !== null) return
+      const retryDelay = networkRecoveryDelayRef.current
+      networkRecoveryDelayRef.current = Math.min(retryDelay * 2, NETWORK_RECOVERY_MAX_DELAY_MS)
+      networkRecoveryTimerRef.current = window.setTimeout(() => {
+        networkRecoveryTimerRef.current = null
+        recoverNetwork()
+      }, retryDelay)
     }
 
     const probeNetwork = () => {
@@ -1336,21 +1355,16 @@ export default function VydajStravyClient({
           networkRecoveryDelayRef.current = NETWORK_RECOVERY_INITIAL_DELAY_MS
           setOnline(true)
           setOfflineNotice('')
-          void syncPendingOfflineEventsInBackground()
-          void downloadOfflineSnapshotInBackground('auto')
+          const synced = await syncPendingOfflineEventsInBackground()
+          if (synced) {
+            const snapshotReady = await downloadOfflineSnapshotInBackground('auto')
+            if (!snapshotReady) scheduleNetworkRecovery(recoverNetwork)
+          } else {
+            scheduleNetworkRecovery(recoverNetwork)
+          }
         } catch {
           setOnline(false)
-          if (navigator.onLine && networkRecoveryTimerRef.current === null) {
-            const retryDelay = networkRecoveryDelayRef.current
-            networkRecoveryDelayRef.current = Math.min(
-              retryDelay * 2,
-              NETWORK_RECOVERY_MAX_DELAY_MS
-            )
-            networkRecoveryTimerRef.current = window.setTimeout(() => {
-              networkRecoveryTimerRef.current = null
-              recoverNetwork()
-            }, retryDelay)
-          }
+          scheduleNetworkRecovery(recoverNetwork)
         } finally {
           networkRecoveryInFlightRef.current = false
         }
@@ -1747,14 +1761,8 @@ export default function VydajStravyClient({
         summary: json.bulkSummary || undefined
       }
 
-      addHistory(item)
-
       if (ok) {
-        const issuedCount = Math.max(1, Number(json.issuedCount || 1))
-        triggerScanFlash('success')
-        playBeep('ok')
-        setSuccessCount(prev => prev + issuedCount)
-        recordServerIssuedInOfflineSnapshot({
+        await recordServerIssuedInOfflineSnapshot({
           qrCode: cleanQr,
           mealDate: currentDatum,
           mealType: currentTypJedla,
@@ -1762,8 +1770,17 @@ export default function VydajStravyClient({
           bulkIssueId,
           issuedId: item.issuedId
         }).catch(() => {
-          // Lokálna offline databáza je iba záloha; online výdaj nesmie blokovať.
+          // Lokálna offline databáza je iba záloha; online výdaj nesmie zlyhať.
         })
+      }
+
+      addHistory(item)
+
+      if (ok) {
+        const issuedCount = Math.max(1, Number(json.issuedCount || 1))
+        triggerScanFlash('success')
+        playBeep('ok')
+        setSuccessCount(prev => prev + issuedCount)
         if (item.issuedId) {
           setSelectedCancelIds([item.issuedId])
         }

@@ -175,7 +175,7 @@ export type OfflineSnapshotDeltaPayload = {
 }
 
 const DB_NAME = 'pohoda-pass-offline-issue'
-const DB_VERSION = 3
+const DB_VERSION = 4
 
 const STORES = {
   snapshots: 'offline_snapshots',
@@ -228,10 +228,18 @@ export function openOfflineIssueDb() {
         store.createIndex('issueId', 'issueId', { unique: false })
         store.createIndex('qrCode', 'qrCode', { unique: false })
         store.createIndex('issuedStatus', 'issuedStatus', { unique: false })
+        store.createIndex('snapshotPerson', ['snapshotId', 'personId'], { unique: false })
+        store.createIndex('snapshotIssue', ['snapshotId', 'issueId'], { unique: false })
       } else {
         const store = request.transaction?.objectStore(STORES.entitlements)
         if (store && !store.indexNames.contains('issueId')) {
           store.createIndex('issueId', 'issueId', { unique: false })
+        }
+        if (store && !store.indexNames.contains('snapshotPerson')) {
+          store.createIndex('snapshotPerson', ['snapshotId', 'personId'], { unique: false })
+        }
+        if (store && !store.indexNames.contains('snapshotIssue')) {
+          store.createIndex('snapshotIssue', ['snapshotId', 'issueId'], { unique: false })
         }
       }
 
@@ -273,7 +281,10 @@ export function openOfflineIssueDb() {
       }
     }
 
-    request.onsuccess = () => resolve(request.result)
+    request.onsuccess = () => {
+      request.result.onversionchange = () => request.result.close()
+      resolve(request.result)
+    }
     request.onerror = () => reject(request.error || new Error('IndexedDB sa nepodarilo otvoriť.'))
   })
 }
@@ -349,6 +360,18 @@ async function getEntitlementsBySnapshot(db: IDBDatabase, snapshotId: string) {
   return indexGetAll<OfflineEntitlement>(store.index('snapshotId'), snapshotId)
 }
 
+async function getEntitlementsByPerson(db: IDBDatabase, snapshotId: string, personId: string) {
+  const transaction = db.transaction(STORES.entitlements, 'readonly')
+  const store = transaction.objectStore(STORES.entitlements)
+  return indexGetAll<OfflineEntitlement>(store.index('snapshotPerson'), [snapshotId, personId])
+}
+
+async function getEntitlementsByIssue(db: IDBDatabase, snapshotId: string, issueId: string) {
+  const transaction = db.transaction(STORES.entitlements, 'readonly')
+  const store = transaction.objectStore(STORES.entitlements)
+  return indexGetAll<OfflineEntitlement>(store.index('snapshotIssue'), [snapshotId, issueId])
+}
+
 function isAlreadyIssued(entitlements: OfflineEntitlement[], personId: string) {
   return entitlements.some(row => row.personId === personId && row.issuedStatus === 'ISSUED')
 }
@@ -422,12 +445,17 @@ export async function processOfflineIssueQr({
     return { ok: false, status: 'UNKNOWN_QR', tone: 'error', message: 'QR kód nie je v offline dátach.' }
   }
 
-  const entitlements = await getEntitlementsBySnapshot(db, snapshot.snapshotId)
-  const personEntitlements = entitlements.filter(row => row.personId === qrRow.personId)
-  const alreadyIssued = isAlreadyIssued(entitlements, qrRow.personId)
+  const personEntitlements = await getEntitlementsByPerson(db, snapshot.snapshotId, qrRow.personId)
+  const pickupIssueIds = qrRow.pickupIssueIds || []
+  const pickupEntitlements = (await Promise.all(
+    pickupIssueIds.map(issueId => getEntitlementsByIssue(db, snapshot.snapshotId, issueId))
+  )).flat()
+  const entitlements = Array.from(new Map(
+    [...personEntitlements, ...pickupEntitlements].map(row => [row.entitlementId, row])
+  ).values())
+  const alreadyIssued = isAlreadyIssued(personEntitlements, qrRow.personId)
   const individual = personEntitlements.find(row => row.mode === 'INDIVIDUAL' && row.entitlementStatus === 'VALID') || null
   const individualAvailable = Boolean(individual && individual.issuedStatus === 'NOT_ISSUED' && !alreadyIssued)
-  const pickupIssueIds = qrRow.pickupIssueIds || []
   const bulkOptions = buildBulkOptions({
     entitlements,
     issueIds: pickupIssueIds,
@@ -475,12 +503,13 @@ export async function processOfflineIssueQr({
 
     const eventId = offlineEventId || makeIssueEventId()
     const issuedPersonIds = Array.from(new Set(rowsToIssue.map(row => row.personId)))
+    const snapshotEntitlements = await getEntitlementsBySnapshot(db, snapshot.snapshotId)
     const now = new Date().toISOString()
     const writeTx = db.transaction([STORES.entitlements, STORES.events], 'readwrite')
     const entitlementStore = writeTx.objectStore(STORES.entitlements)
     const eventStore = writeTx.objectStore(STORES.events)
 
-    entitlements
+    snapshotEntitlements
       .filter(row => issuedPersonIds.includes(row.personId) && row.issuedStatus === 'NOT_ISSUED')
       .forEach(row => {
         entitlementStore.put({
@@ -549,8 +578,8 @@ export async function processOfflineIssueQr({
   const entitlementStore = writeTx.objectStore(STORES.entitlements)
   const eventStore = writeTx.objectStore(STORES.events)
 
-  entitlements
-    .filter(row => row.personId === individual.personId && row.issuedStatus === 'NOT_ISSUED')
+  personEntitlements
+    .filter(row => row.issuedStatus === 'NOT_ISSUED')
     .forEach(row => {
       entitlementStore.put({
         ...row,
@@ -615,12 +644,7 @@ export async function recordServerIssuedInOfflineSnapshot({
   if (!cleanQr || !mealDate || !mealType) return false
 
   const db = await openOfflineIssueDb()
-  const snapshots = await requestToPromise<OfflineSnapshot[]>(
-    db.transaction(STORES.snapshots, 'readonly').objectStore(STORES.snapshots).getAll()
-  )
-  const snapshot = snapshots
-    .filter(row => row.mealDate === mealDate && row.mealType === mealType)
-    .sort((a, b) => b.preparedAt.localeCompare(a.preparedAt))[0] || null
+  const snapshot = await getLatestSnapshotFromDb(db, mealDate, mealType)
 
   if (!snapshot) return false
 
@@ -631,31 +655,35 @@ export async function recordServerIssuedInOfflineSnapshot({
 
   if (!qrRow || qrRow.snapshotId !== snapshot.snapshotId) return false
 
-  const entitlements = await getEntitlementsBySnapshot(db, snapshot.snapshotId)
   const normalizedBulkIssueId = String(bulkIssueId || '').replace(/^registration:/, '')
-  const rowsToIssue = issueAction === 'BULK' && normalizedBulkIssueId
-    ? entitlements.filter(row => {
-        return row.mode === 'GROUP_ISSUE' &&
-          row.issueId === normalizedBulkIssueId &&
-          row.entitlementStatus === 'VALID' &&
-          row.issuedStatus === 'NOT_ISSUED'
-      })
-    : entitlements.filter(row => {
-        return row.personId === qrRow.personId &&
-          row.entitlementStatus === 'VALID' &&
-          row.issuedStatus === 'NOT_ISSUED'
-      })
+  const relevantEntitlements = issueAction === 'BULK' && normalizedBulkIssueId
+    ? await getEntitlementsByIssue(db, snapshot.snapshotId, normalizedBulkIssueId)
+    : await getEntitlementsByPerson(db, snapshot.snapshotId, qrRow.personId)
+  const rowsToIssue = relevantEntitlements.filter(row => {
+    if (issueAction === 'BULK' && normalizedBulkIssueId) {
+      return row.mode === 'GROUP_ISSUE' &&
+        row.issueId === normalizedBulkIssueId &&
+        row.entitlementStatus === 'VALID' &&
+        row.issuedStatus === 'NOT_ISSUED'
+    }
+    return row.personId === qrRow.personId &&
+      row.entitlementStatus === 'VALID' &&
+      row.issuedStatus === 'NOT_ISSUED'
+  })
 
   if (rowsToIssue.length === 0) return false
 
   const issuedPersonIds = Array.from(new Set(rowsToIssue.map(row => row.personId)))
+  const entitlementsToUpdate = issueAction === 'BULK'
+    ? (await getEntitlementsBySnapshot(db, snapshot.snapshotId)).filter(row => issuedPersonIds.includes(row.personId))
+    : relevantEntitlements
   const marker = `server-issued:${issuedId || Date.now()}`
   const now = new Date().toISOString()
   const writeTx = db.transaction(STORES.entitlements, 'readwrite')
   const entitlementStore = writeTx.objectStore(STORES.entitlements)
 
-  entitlements
-    .filter(row => issuedPersonIds.includes(row.personId) && row.issuedStatus === 'NOT_ISSUED')
+  entitlementsToUpdate
+    .filter(row => row.issuedStatus === 'NOT_ISSUED')
     .forEach(row => {
       entitlementStore.put({
         ...row,
