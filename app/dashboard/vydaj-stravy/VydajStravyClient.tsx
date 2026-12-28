@@ -9,13 +9,13 @@ import {
   applyOfflineSyncResults,
   cancelLastOfflineIssue,
   getOrCreateOfflineDeviceId,
-  listCachedServerIssued,
+  listCachedIssued,
   listOfflinePendingEvents,
   listOfflineSnapshots,
   processOfflineIssueQr,
   recordServerIssuedInOfflineSnapshot,
   recordServerCancelledInOfflineSnapshot,
-  queueOfflineServerCancellation,
+  queueOfflineIssuedCancellation,
   saveOfflineSnapshotPayload,
   type OfflineServerCancellation,
   type OfflineIssueScanResult
@@ -920,7 +920,7 @@ export default function VydajStravyClient({
     const currentTypJedla = typJedlaRef.current
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      const cachedRows = await listCachedServerIssued(currentDatum, currentTypJedla).catch(() => [])
+      const cachedRows = await listCachedIssued(currentDatum, currentTypJedla).catch(() => [])
       const cachedIssues = new Map<string, {
         mode: 'INDIVIDUAL' | 'BULK'
         issuedAt: string
@@ -929,7 +929,8 @@ export default function VydajStravyClient({
       }>()
 
       cachedRows.forEach(row => {
-        const records = row.serverIssuedRecords?.length
+        const hasServerIssueMarker = row.localIssuedEventId === 'server-issued' || row.localIssuedEventId.startsWith('server-issued:')
+        const records = hasServerIssueMarker && row.serverIssuedRecords?.length
           ? row.serverIssuedRecords
           : [{
               issuedId: `legacy:${row.personId}`,
@@ -955,11 +956,12 @@ export default function VydajStravyClient({
       const cachedItems: ScanItem[] = Array.from(cachedIssues.entries()).flatMap(([issueKey, issue]) => {
         const people = Array.from(issue.people.values())
         const children: ScanItem[] = people.map(row => {
-          const cachedRecord = row.serverIssuedRecords?.find(record => {
+          const hasServerIssueMarker = row.localIssuedEventId === 'server-issued' || row.localIssuedEventId.startsWith('server-issued:')
+          const cachedRecord = hasServerIssueMarker ? row.serverIssuedRecords?.find(record => {
             return issue.mode === 'BULK'
               ? `bulk:${record.groupKey}` === issueKey
               : `individual:${record.issuedId}:${row.personId}` === issueKey
-          })
+          }) : undefined
 
           return {
             id: `cached:${issueKey}:${row.personId}`,
@@ -1299,12 +1301,15 @@ export default function VydajStravyClient({
 
         await applyOfflineSyncResults(data.results || [])
         const conflictCount = Number(data.conflictCount || 0)
+        const retryCount = Number(data.retryCount || 0)
         setOfflineNotice(conflictCount > 0
           ? `Offline synchronizácia hotová, konflikty: ${conflictCount}.`
-          : ''
+          : retryCount > 0
+            ? `Synchronizácia čaká na opakovanie (${retryCount}). Offline dáta zatiaľ nemením.`
+            : ''
         )
         refreshRecentIssuedInBackground()
-        return true
+        return retryCount === 0
       } catch {
         setOfflineNotice('Offline výdaje ostali uložené v zariadení. Synchronizácia sa zopakuje po pripojení.')
         return false
@@ -1333,7 +1338,7 @@ export default function VydajStravyClient({
         await syncPendingOfflineEventsInBackground()
         const remainingEvents = await listOfflinePendingEvents()
         if (remainingEvents.length > 0) {
-          setOfflineNotice('Offline dáta sa neobnovili, lebo v zariadení čakajú neodoslané výdaje.')
+          setOfflineNotice(`Offline dáta zatiaľ nemením: ${remainingEvents.length} výdajov čaká na synchronizáciu.`)
           return false
         }
       }
@@ -2145,7 +2150,7 @@ export default function VydajStravyClient({
           throw new Error('Lokálna záloha neobsahuje všetky vybrané osoby. Obnov zoznam po pripojení.')
         }
 
-        const queued = await queueOfflineServerCancellation(personIds, datumRef.current, typJedlaRef.current)
+        const queued = await queueOfflineIssuedCancellation(personIds, datumRef.current, typJedlaRef.current)
         if (!queued.ok) {
           throw new Error('Vybrané výdaje sa v offline zálohe zmenili. Obnov zoznam a skús to znova.')
         }

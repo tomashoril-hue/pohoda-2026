@@ -769,20 +769,16 @@ export async function recordServerCancelledInOfflineSnapshot(changes: OfflineSer
   return updatedAnySnapshot
 }
 
-export async function listCachedServerIssued(mealDate: string, mealType: OfflineSnapshot['mealType']) {
+export async function listCachedIssued(mealDate: string, mealType: OfflineSnapshot['mealType']) {
   const db = await openOfflineIssueDb()
   const snapshot = await getLatestSnapshotFromDb(db, mealDate, mealType)
   if (!snapshot) return []
 
   const entitlements = await getEntitlementsBySnapshot(db, snapshot.snapshotId)
-  return entitlements.filter(row => {
-    return row.issuedStatus === 'ISSUED' && (
-      row.localIssuedEventId === 'server-issued' || row.localIssuedEventId.startsWith('server-issued:')
-    )
-  })
+  return entitlements.filter(row => row.issuedStatus === 'ISSUED')
 }
 
-export async function queueOfflineServerCancellation(personIds: string[], mealDate: string, mealType: OfflineSnapshot['mealType']) {
+export async function queueOfflineIssuedCancellation(personIds: string[], mealDate: string, mealType: OfflineSnapshot['mealType']) {
   const uniquePersonIds = Array.from(new Set(personIds.filter(Boolean)))
   if (uniquePersonIds.length === 0) return { ok: false as const, count: 0 }
 
@@ -792,9 +788,7 @@ export async function queueOfflineServerCancellation(personIds: string[], mealDa
 
   const entitlements = await getEntitlementsBySnapshot(db, snapshot.snapshotId)
   const rowsToCancel = entitlements.filter(row => {
-    return uniquePersonIds.includes(row.personId) &&
-      row.issuedStatus === 'ISSUED' &&
-      (row.localIssuedEventId === 'server-issued' || row.localIssuedEventId.startsWith('server-issued:'))
+    return uniquePersonIds.includes(row.personId) && row.issuedStatus === 'ISSUED'
   })
   const foundPersonIds = Array.from(new Set(rowsToCancel.map(row => row.personId)))
   if (foundPersonIds.length !== uniquePersonIds.length) return { ok: false as const, count: 0 }
