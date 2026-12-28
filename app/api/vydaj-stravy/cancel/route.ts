@@ -21,10 +21,15 @@ export async function POST(req: NextRequest) {
     const issuedIds = Array.isArray(body.issuedIds)
       ? body.issuedIds.map((id: any) => String(id || '').trim()).filter(Boolean)
       : []
-    const idsToCancel = Array.from(new Set(issuedIds.length > 0 ? issuedIds : issuedId ? [issuedId] : []))
+    const idsToCancel = Array.from(new Set<string>(issuedIds.length > 0 ? issuedIds : issuedId ? [issuedId] : []))
 
     if (idsToCancel.length === 0) {
       return NextResponse.json({ error: 'Chýba ID výdaja.' }, { status: 400 })
+    }
+
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    if (idsToCancel.some(id => !uuidPattern.test(id))) {
+      return NextResponse.json({ error: 'Zoznam výdajov je neaktuálny. Obnov zoznam a skús to znova.' }, { status: 400 })
     }
 
     const { data: issuedMeals, error: issuedMealError } = await supabaseServer

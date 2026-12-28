@@ -954,23 +954,33 @@ export default function VydajStravyClient({
 
       const cachedItems: ScanItem[] = Array.from(cachedIssues.entries()).flatMap(([issueKey, issue]) => {
         const people = Array.from(issue.people.values())
-        const children: ScanItem[] = people.map(row => ({
-          id: `cached:${issueKey}:${row.personId}`,
-          itemType: 'INDIVIDUAL',
-          typJedla: currentTypJedla,
-          status: 'ISSUED',
-          tone: 'success',
-          message: 'Vydané',
-          personName: row.fullName || 'Bez mena',
-          email: '',
-          choice: row.choice,
-          method: issue.mode === 'BULK' ? 'HROMADNE' : 'INDIVIDUALNE',
-          groupName: row.registrationGroupName,
-          issuedId: `cached:${issueKey}:${row.personId}`,
-          issuedAt: issue.issuedAt || row.updatedAt,
-          personId: row.personId,
-          offlineServerIssued: true
-        }))
+        const children: ScanItem[] = people.map(row => {
+          const cachedRecord = row.serverIssuedRecords?.find(record => {
+            return issue.mode === 'BULK'
+              ? `bulk:${record.groupKey}` === issueKey
+              : `individual:${record.issuedId}:${row.personId}` === issueKey
+          })
+
+          return {
+            id: `cached:${issueKey}:${row.personId}`,
+            itemType: 'INDIVIDUAL',
+            typJedla: currentTypJedla,
+            status: 'ISSUED',
+            tone: 'success',
+            message: 'Vydané',
+            personName: row.fullName || 'Bez mena',
+            email: '',
+            choice: row.choice,
+            method: issue.mode === 'BULK' ? 'HROMADNE' : 'INDIVIDUALNE',
+            groupName: row.registrationGroupName,
+            issuedId: cachedRecord?.issuedId && !cachedRecord.issuedId.startsWith('legacy:')
+              ? cachedRecord.issuedId
+              : `cached:${issueKey}:${row.personId}`,
+            issuedAt: issue.issuedAt || row.updatedAt,
+            personId: row.personId,
+            offlineServerIssued: true
+          }
+        })
 
         if (issue.mode === 'BULK') {
           const first = people[0]
@@ -1098,7 +1108,7 @@ export default function VydajStravyClient({
   }
 
   useEffect(() => {
-    if (!online && cancelOpen) {
+    if (cancelOpen) {
       void refreshRecentIssued()
     }
   }, [online, cancelOpen, datum, typJedla])
@@ -2164,6 +2174,14 @@ export default function VydajStravyClient({
       const idsToCancel = itemsToCancel.map(item => item.issuedId).filter(Boolean)
 
       if (!idsToCancel.length) return
+
+      const isUuid = (id: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)
+      if (idsToCancel.some(id => !isUuid(id))) {
+        setSelectedCancelIds([])
+        setOfflineNotice('Obnovujem zoznam výdajov zo servera. Vyber ich znova.')
+        await refreshRecentIssued()
+        return
+      }
 
       const res = await fetch('/api/vydaj-stravy/cancel', {
         method: 'POST',
