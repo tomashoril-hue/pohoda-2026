@@ -1503,8 +1503,8 @@ export default function VydajStravyClient({
     const handleOnline = () => {
       clearNetworkRecoveryTimer()
       networkRecoveryDelayRef.current = NETWORK_RECOVERY_INITIAL_DELAY_MS
-      setOnline(false)
-      setOfflineNotice('Pripojenie sa overuje. Výdaj môže použiť uložené offline dáta.')
+      setOnline(true)
+      setOfflineNotice('')
       recoverNetwork()
     }
     const handleOffline = () => {
@@ -1516,6 +1516,10 @@ export default function VydajStravyClient({
     }
     const handleResume = () => {
       if (document.visibilityState !== 'visible') return
+      if (navigator.onLine) {
+        setOnline(true)
+        setOfflineNotice('')
+      }
       recoverNetwork()
     }
 
