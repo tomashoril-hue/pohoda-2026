@@ -321,6 +321,10 @@ async function userRequiresProductionVillageDinner(userId: string, date: string)
 }
 
 async function processIssue(event: OfflineSyncEvent, actorId: string, access: GlobalAccess): Promise<EventResult> {
+  if (!access.canPrepareOfflineIssue) {
+    return conflict(event, actorId, 'CONFLICT_ISSUE_FORBIDDEN', 'Na synchronizáciu offline výdaja nemáš oprávnenie.')
+  }
+
   const meal = normalizeMeal(event.mealType)
   if (!meal || !event.personId) {
     return conflict(event, actorId, 'CONFLICT_INVALID_EVENT', 'Offline udalosť nemá povinné údaje.')
@@ -539,7 +543,112 @@ async function processIssue(event: OfflineSyncEvent, actorId: string, access: Gl
   return result
 }
 
-async function processCancel(event: OfflineSyncEvent, actorId: string): Promise<EventResult> {
+async function processCancel(event: OfflineSyncEvent, actorId: string, access: GlobalAccess): Promise<EventResult> {
+  if (!event.targetOfflineEventId && event.issuedPersonIds?.length) {
+    if (!access.canAdminFoodIssue) {
+      return conflict(event, actorId, 'CONFLICT_CANCEL_FORBIDDEN', 'Na storno už vydaných jedál nemáš oprávnenie.')
+    }
+
+    const userIds = uniqueClean(event.issuedPersonIds)
+    const { data: activeRows, error: activeError } = await supabaseServer
+      .from('vydaj_jedal')
+      .select('id, user_id, registration_group_issue_id, hromadny_vydaj_id')
+      .eq('datum', event.mealDate)
+      .eq('typ_jedla', event.mealType)
+      .eq('status', 'VYDANE')
+      .in('user_id', userIds)
+
+    if (activeError) throw activeError
+
+    const rowsByUser = new Map<string, any[]>()
+    for (const row of activeRows || []) {
+      rowsByUser.set(row.user_id, [...(rowsByUser.get(row.user_id) || []), row])
+    }
+
+    if (userIds.some(userId => (rowsByUser.get(userId) || []).length !== 1)) {
+      return conflict(
+        event,
+        actorId,
+        'CONFLICT_CANCEL_TARGET_CHANGED',
+        'Niektorý výdaj už bol zmenený alebo stornovaný. Obnov zoznam a skontroluj vybrané osoby.'
+      )
+    }
+
+    const rowsToCancel = userIds.map(userId => rowsByUser.get(userId)![0])
+    const idsToCancel = rowsToCancel.map(row => row.id)
+    const now = new Date().toISOString()
+    const { data: cancelledRows, error: cancelError } = await supabaseServer
+      .from('vydaj_jedal')
+      .update({
+        status: 'STORNOVANE',
+        cancelled_by: actorId,
+        cancelled_at: now,
+        note: `Offline storno zo zariadenia ${event.deviceId}.`
+      })
+      .in('id', idsToCancel)
+      .eq('status', 'VYDANE')
+      .select('id, user_id, registration_group_issue_id, hromadny_vydaj_id')
+
+    if (cancelError) throw cancelError
+    if ((cancelledRows || []).length !== idsToCancel.length) {
+      const { data: stillActiveRows, error: verifyError } = await supabaseServer
+        .from('vydaj_jedal')
+        .select('user_id')
+        .eq('datum', event.mealDate)
+        .eq('typ_jedla', event.mealType)
+        .eq('status', 'VYDANE')
+        .in('user_id', userIds)
+
+      if (verifyError) throw verifyError
+      if ((stillActiveRows || []).length > 0) {
+        return conflict(
+          event,
+          actorId,
+          'CONFLICT_CANCEL_TARGET_CHANGED',
+          'Niektorý výdaj sa počas storna zmenil. Skontroluj stav výdajov online.'
+        )
+      }
+    }
+
+    const legacyIssueUsers = new Map<string, string[]>()
+    const registrationIssueUsers = new Map<string, string[]>()
+    for (const row of cancelledRows || []) {
+      if (row.hromadny_vydaj_id) {
+        legacyIssueUsers.set(row.hromadny_vydaj_id, [...(legacyIssueUsers.get(row.hromadny_vydaj_id) || []), row.user_id])
+      }
+      if (row.registration_group_issue_id) {
+        registrationIssueUsers.set(row.registration_group_issue_id, [...(registrationIssueUsers.get(row.registration_group_issue_id) || []), row.user_id])
+      }
+    }
+
+    for (const [issueId, affectedUserIds] of legacyIssueUsers) {
+      const { error } = await supabaseServer
+        .from('hromadny_vydaj_polozky')
+        .update({ status: 'PLANNED', updated_at: now })
+        .eq('hromadny_vydaj_id', issueId)
+        .in('user_id', affectedUserIds)
+        .in('status', ['BULK_ISSUED', 'INDIVIDUAL_ISSUED'])
+      if (error) console.error('Offline cancel: legacy group item update failed', error.message)
+    }
+
+    for (const [issueId, affectedUserIds] of registrationIssueUsers) {
+      const { error } = await supabaseServer
+        .from('registration_group_issue_items')
+        .update({ status: 'PLANNED', updated_at: now })
+        .eq('issue_id', issueId)
+        .in('user_id', affectedUserIds)
+        .in('status', ['BULK_ISSUED', 'INDIVIDUAL_ISSUED'])
+      if (error) console.error('Offline cancel: registration group item update failed', error.message)
+    }
+
+    const result: EventResult = {
+      offlineEventId: event.offlineEventId,
+      resultStatus: 'SYNCED'
+    }
+    await storeEventResult({ event, actorId, result })
+    return result
+  }
+
   if (!event.targetOfflineEventId) {
     return conflict(event, actorId, 'CONFLICT_CANCEL_WITHOUT_ACTIVE_ISSUE', 'Storno nemá cieľový offline výdaj.')
   }
@@ -611,7 +720,7 @@ async function processEvent(event: OfflineSyncEvent, actorId: string, access: Gl
 
   try {
     return event.operation === 'CANCEL_ISSUE'
-      ? await processCancel(event, actorId)
+      ? await processCancel(event, actorId, access)
       : await processIssue(event, actorId, access)
   } catch (err: any) {
     return {
@@ -634,7 +743,7 @@ export async function POST(req: NextRequest) {
     }
 
     const access = await getGlobalAccess(actor.id)
-    if (!access.canPrepareOfflineIssue) {
+    if (!access.canPrepareOfflineIssue && !access.canAdminFoodIssue) {
       return NextResponse.json({ error: 'Nemáš oprávnenie synchronizovať offline výdaj.' }, { status: 403 })
     }
 

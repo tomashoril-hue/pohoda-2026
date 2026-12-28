@@ -193,6 +193,7 @@ export async function GET(req: NextRequest) {
 
         return {
           issuedId: row.id,
+          personId: row.user_id,
           typJedla: row.typ_jedla,
           issuedAt: row.issued_at,
           personName: fullName(person) || person?.email || '',

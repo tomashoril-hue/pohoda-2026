@@ -90,6 +90,7 @@ export type OfflineIssueEvent = {
   preparedByUserId: string
   syncStatus: 'PENDING' | 'SYNCED' | 'CONFLICT' | 'FAILED_RETRY' | 'IGNORED_DUPLICATE'
   targetOfflineEventId?: string
+  cancelledIssuedMarkers?: Record<string, string>
 }
 
 export type ChoiceSummary = {
@@ -751,6 +752,81 @@ export async function recordServerCancelledInOfflineSnapshot(changes: OfflineSer
   return updatedAnySnapshot
 }
 
+export async function listCachedServerIssued(mealDate: string, mealType: OfflineSnapshot['mealType']) {
+  const db = await openOfflineIssueDb()
+  const snapshot = await getLatestSnapshotFromDb(db, mealDate, mealType)
+  if (!snapshot) return []
+
+  const entitlements = await getEntitlementsBySnapshot(db, snapshot.snapshotId)
+  return entitlements.filter(row => {
+    return row.issuedStatus === 'ISSUED' && (
+      row.localIssuedEventId === 'server-issued' || row.localIssuedEventId.startsWith('server-issued:')
+    )
+  })
+}
+
+export async function queueOfflineServerCancellation(personIds: string[], mealDate: string, mealType: OfflineSnapshot['mealType']) {
+  const uniquePersonIds = Array.from(new Set(personIds.filter(Boolean)))
+  if (uniquePersonIds.length === 0) return { ok: false as const, count: 0 }
+
+  const db = await openOfflineIssueDb()
+  const snapshot = await getLatestSnapshotFromDb(db, mealDate, mealType)
+  if (!snapshot) return { ok: false as const, count: 0 }
+
+  const entitlements = await getEntitlementsBySnapshot(db, snapshot.snapshotId)
+  const rowsToCancel = entitlements.filter(row => {
+    return uniquePersonIds.includes(row.personId) &&
+      row.issuedStatus === 'ISSUED' &&
+      (row.localIssuedEventId === 'server-issued' || row.localIssuedEventId.startsWith('server-issued:'))
+  })
+  const foundPersonIds = Array.from(new Set(rowsToCancel.map(row => row.personId)))
+  if (foundPersonIds.length !== uniquePersonIds.length) return { ok: false as const, count: 0 }
+
+  const cancelledIssuedMarkers = Object.fromEntries(
+    foundPersonIds.map(personId => [
+      personId,
+      rowsToCancel.find(row => row.personId === personId)?.localIssuedEventId || 'server-issued'
+    ])
+  )
+  const now = new Date().toISOString()
+  const eventId = makeIssueEventId()
+  const transaction = db.transaction([STORES.entitlements, STORES.events], 'readwrite')
+  const entitlementStore = transaction.objectStore(STORES.entitlements)
+
+  rowsToCancel.forEach(row => {
+    entitlementStore.put({
+      ...row,
+      issuedStatus: 'NOT_ISSUED',
+      localIssuedEventId: '',
+      updatedAt: now
+    })
+  })
+
+  transaction.objectStore(STORES.events).put({
+    offlineEventId: eventId,
+    deviceId: snapshot.deviceId,
+    snapshotId: snapshot.snapshotId,
+    operation: 'CANCEL_ISSUE',
+    issueAction: 'INDIVIDUAL',
+    qrCode: '',
+    entitlementId: rowsToCancel[0]?.entitlementId || '',
+    personId: foundPersonIds[0],
+    issuedPersonIds: foundPersonIds,
+    issuedCount: foundPersonIds.length,
+    choiceSummary: choiceSummary(rowsToCancel),
+    mealDate,
+    mealType,
+    issueLocation: snapshot.issueLocation,
+    createdAt: now,
+    preparedByUserId: snapshot.preparedByUserId,
+    syncStatus: 'PENDING',
+    cancelledIssuedMarkers
+  } satisfies OfflineIssueEvent)
+
+  await txDone(transaction)
+  return { ok: true as const, count: foundPersonIds.length }
+}
+
 export async function cancelLastOfflineIssue(): Promise<OfflineIssueScanResult> {
   const db = await openOfflineIssueDb()
   const snapshot = await getLatestSnapshotFromDb(db)
@@ -878,10 +954,11 @@ export async function applyOfflineSyncResults(results: OfflineSyncEventResult[])
 
   const db = await openOfflineIssueDb()
   const now = new Date().toISOString()
-  const transaction = db.transaction([STORES.events, STORES.syncResults, STORES.conflicts], 'readwrite')
+  const transaction = db.transaction([STORES.events, STORES.syncResults, STORES.conflicts, STORES.entitlements], 'readwrite')
   const eventStore = transaction.objectStore(STORES.events)
   const syncStore = transaction.objectStore(STORES.syncResults)
   const conflictStore = transaction.objectStore(STORES.conflicts)
+  const entitlementStore = transaction.objectStore(STORES.entitlements)
 
   for (const result of results) {
     const event = await requestToPromise<OfflineIssueEvent | undefined>(eventStore.get(result.offlineEventId))
@@ -897,6 +974,25 @@ export async function applyOfflineSyncResults(results: OfflineSyncEventResult[])
       ...event,
       syncStatus
     })
+
+    if (
+      event.operation === 'CANCEL_ISSUE' &&
+      result.resultStatus !== 'SYNCED' &&
+      result.resultStatus !== 'IGNORED_DUPLICATE'
+    ) {
+      const restorePersonIds = new Set(event.issuedPersonIds || [event.personId])
+      const rows = await indexGetAll<OfflineEntitlement>(entitlementStore.index('snapshotId'), event.snapshotId)
+      rows
+        .filter(row => restorePersonIds.has(row.personId) && row.mealDate === event.mealDate && row.mealType === event.mealType)
+        .forEach(row => {
+          entitlementStore.put({
+            ...row,
+            issuedStatus: 'ISSUED',
+            localIssuedEventId: event.cancelledIssuedMarkers?.[row.personId] || event.targetOfflineEventId || 'server-issued',
+            updatedAt: now
+          })
+        })
+    }
 
     syncStore.put({
       offlineEventId: result.offlineEventId,

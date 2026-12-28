@@ -9,11 +9,13 @@ import {
   applyOfflineSyncResults,
   cancelLastOfflineIssue,
   getOrCreateOfflineDeviceId,
+  listCachedServerIssued,
   listOfflinePendingEvents,
   listOfflineSnapshots,
   processOfflineIssueQr,
   recordServerIssuedInOfflineSnapshot,
   recordServerCancelledInOfflineSnapshot,
+  queueOfflineServerCancellation,
   saveOfflineSnapshotPayload,
   type OfflineServerCancellation,
   type OfflineIssueScanResult
@@ -36,6 +38,8 @@ type ScanItem = {
   groupName: string
   issuedId: string
   issuedAt: string
+  personId?: string
+  offlineServerIssued?: boolean
   detail?: string
   summary?: {
     MASO: number
@@ -903,6 +907,97 @@ export default function VydajStravyClient({
   const refreshRecentIssued = async (options?: { printMode?: boolean; search?: string; page?: number; pageSize?: number; scope?: 'MINE' | 'ALL' }) => {
     const currentDatum = datumRef.current
     const currentTypJedla = typJedlaRef.current
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const cachedRows = await listCachedServerIssued(currentDatum, currentTypJedla).catch(() => [])
+      const byMarker = new Map<string, typeof cachedRows>()
+      cachedRows.forEach(row => {
+        byMarker.set(row.localIssuedEventId, [...(byMarker.get(row.localIssuedEventId) || []), row])
+      })
+
+      const cachedItems: ScanItem[] = Array.from(byMarker.entries()).map(([marker, rows]) => {
+        const byPerson = new Map<string, (typeof rows)[number]>()
+        rows.forEach(row => {
+          const previous = byPerson.get(row.personId)
+          if (!previous || row.mode === 'GROUP_ISSUE') byPerson.set(row.personId, row)
+        })
+        const people = Array.from(byPerson.values())
+        const children: ScanItem[] = people.map(row => ({
+          id: `cached:${marker}:${row.personId}`,
+          itemType: 'INDIVIDUAL',
+          typJedla: currentTypJedla,
+          status: 'ISSUED',
+          tone: 'success',
+          message: 'Vydané',
+          personName: row.fullName || 'Bez mena',
+          email: '',
+          choice: row.choice,
+          method: 'INDIVIDUALNE',
+          groupName: row.registrationGroupName,
+          issuedId: `cached:${marker}:${row.personId}`,
+          issuedAt: row.updatedAt,
+          personId: row.personId,
+          offlineServerIssued: true
+        }))
+
+        if (children.length > 1) {
+          const first = people[0]
+          const groupName = first?.issueTitle || first?.registrationGroupName || 'Hromadný výdaj'
+          const summary = children.reduce((counts, child) => {
+            const choice = child.choice === 'MASO' || child.choice === 'VEGE' || child.choice === 'DIETA' ? child.choice : 'NEZADANE'
+            counts[choice] += 1
+            return counts
+          }, { MASO: 0, VEGE: 0, DIETA: 0, NEZADANE: 0 })
+
+          return {
+            id: `cached:${marker}`,
+            itemType: 'BULK',
+            typJedla: currentTypJedla,
+            status: 'ISSUED',
+            tone: 'success',
+            message: 'Vydané hromadne',
+            personName: groupName,
+            email: '',
+            choice: '',
+            method: 'HROMADNE',
+            groupName,
+            issuedId: `cached:${marker}`,
+            issuedAt: children[0]?.issuedAt || '',
+            summary,
+            children,
+            offlineServerIssued: true
+          }
+        }
+
+        return children[0] || {
+          id: `cached:${marker}`,
+          typJedla: currentTypJedla,
+          status: 'ISSUED',
+          tone: 'success',
+          message: 'Vydané',
+          personName: '',
+          email: '',
+          choice: '',
+          method: 'INDIVIDUALNE',
+          groupName: '',
+          issuedId: `cached:${marker}`,
+          issuedAt: '',
+          offlineServerIssued: true
+        }
+      })
+
+      setRecentIssued(cachedItems)
+      setEditChoices(Object.fromEntries(cachedItems.flatMap(item => item.children?.length ? item.children : [item]).map(item => [item.issuedId, item.choice || ''])))
+      setSelectedCancelIds(prev => prev.filter(id => cachedItems.some(item => item.issuedId === id || item.children?.some(child => child.issuedId === id))))
+      if (options?.printMode) {
+        setPrintTotal(cachedItems.length)
+        setPrintPage(1)
+        setPrintPageSize(options.pageSize || printPageSize)
+        setPrintListLoading(false)
+      }
+      return
+    }
+
     const search = (options?.search || '').trim()
     const nextPage = options?.page || 1
     const nextPageSize = options?.pageSize || printPageSize
@@ -942,6 +1037,8 @@ export default function VydajStravyClient({
       tone: 'success',
       message: item.method === 'HROMADNE' ? 'Vydané hromadne' : 'Vydané',
       personName: item.personName || '',
+      personId: item.personId || '',
+      offlineServerIssued: true,
       email: item.email || '',
       choice: item.choice || '',
       method: item.method || '',
@@ -957,6 +1054,8 @@ export default function VydajStravyClient({
         tone: 'success',
         message: child.method === 'HROMADNE' ? 'Vydané hromadne' : 'Vydané',
         personName: child.personName || '',
+        personId: child.personId || '',
+        offlineServerIssued: true,
         email: child.email || '',
         choice: child.choice || '',
         method: child.method || '',
@@ -977,6 +1076,12 @@ export default function VydajStravyClient({
     setEditChoices(Object.fromEntries(editableItems.map(item => [item.issuedId, item.choice || ''])))
     setSelectedCancelIds(prev => prev.filter(id => items.some(item => item.issuedId === id)))
   }
+
+  useEffect(() => {
+    if (!online && cancelOpen) {
+      void refreshRecentIssued()
+    }
+  }, [online, cancelOpen, datum, typJedla])
 
   const openPrintModal = async () => {
     setPrintOpen(true)
@@ -1993,6 +2098,39 @@ export default function VydajStravyClient({
 
     try {
       const itemsToCancel = selectedCancelItems.flatMap(item => item.children?.length ? item.children : [item])
+      const personIds = Array.from(new Set(itemsToCancel.map(item => item.personId).filter(Boolean))) as string[]
+
+      if (!online || !navigator.onLine) {
+        if (personIds.length !== itemsToCancel.length) {
+          throw new Error('Lokálna záloha neobsahuje všetky vybrané osoby. Obnov zoznam po pripojení.')
+        }
+
+        const queued = await queueOfflineServerCancellation(personIds, datumRef.current, typJedlaRef.current)
+        if (!queued.ok) {
+          throw new Error('Vybrané výdaje sa v offline zálohe zmenili. Obnov zoznam a skús to znova.')
+        }
+
+        addHistory({
+          id: `${Date.now()}-offline-server-cancel`,
+          typJedla: typJedlaRef.current,
+          status: 'CANCEL_QUEUED',
+          tone: 'warning',
+          message: `Storno ${queued.count} výdajov čaká na synchronizáciu.`,
+          personName: queued.count === 1 ? itemsToCancel[0]?.personName || '' : `${queued.count} osôb`,
+          email: '',
+          choice: '',
+          method: '',
+          groupName: '',
+          issuedId: '',
+          issuedAt: new Date().toISOString()
+        })
+        setOfflineNotice(`Storno ${queued.count} výdajov je uložené v zariadení a čaká na synchronizáciu.`)
+        playBeep('ok')
+        setSelectedCancelIds([])
+        await refreshRecentIssued()
+        return
+      }
+
       const idsToCancel = itemsToCancel.map(item => item.issuedId).filter(Boolean)
 
       if (!idsToCancel.length) return
@@ -2978,7 +3116,9 @@ export default function VydajStravyClient({
           <div style={styles.cancelHeader}>
             <div>
               <h2 style={styles.sectionTitle}>Storno posledných výdajov</h2>
-              <p style={styles.cancelHint}>Vyber jeden alebo viac z posledných 10 výdajov.</p>
+              <p style={styles.cancelHint}>
+                {online ? 'Vyber výdaj alebo konkrétne osoby.' : 'Vyber výdaj alebo osoby. Storno sa zosynchronizuje po pripojení.'}
+              </p>
             </div>
 
             {!online && (
