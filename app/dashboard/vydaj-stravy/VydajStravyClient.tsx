@@ -1418,7 +1418,7 @@ export default function VydajStravyClient({
     }
 
     const scheduleNetworkRecovery = (recoverNetwork: () => void) => {
-      if (!navigator.onLine || networkRecoveryTimerRef.current !== null) return
+      if (networkRecoveryTimerRef.current !== null) return
       const retryDelay = networkRecoveryDelayRef.current
       networkRecoveryDelayRef.current = Math.min(retryDelay * 2, NETWORK_RECOVERY_MAX_DELAY_MS)
       networkRecoveryTimerRef.current = window.setTimeout(() => {
@@ -1428,14 +1428,13 @@ export default function VydajStravyClient({
     }
 
     const probeNetwork = () => {
-      if (!navigator.onLine) return Promise.resolve(false)
       if (networkProbePromiseRef.current) return networkProbePromiseRef.current
 
       const probe = fetchJsonWithTimeout('/api/offline/health', {
         method: 'GET',
         cache: 'no-store'
       }, NETWORK_RECOVERY_TIMEOUT_MS)
-        .then(({ response, data }) => response.ok && Boolean(data?.ok) && navigator.onLine)
+        .then(({ response, data }) => response.ok && Boolean(data?.ok))
         .catch(() => false)
         .finally(() => {
           if (networkProbePromiseRef.current === probe) {
@@ -1450,7 +1449,7 @@ export default function VydajStravyClient({
     probeNetworkRef.current = probeNetwork
 
     const recoverNetwork = () => {
-      if (!navigator.onLine || networkRecoveryInFlightRef.current) return
+      if (networkRecoveryInFlightRef.current) return
 
       networkRecoveryInFlightRef.current = true
 
@@ -1471,6 +1470,7 @@ export default function VydajStravyClient({
           }
         } catch {
           setOnline(false)
+          setOfflineNotice('Internet zatiaľ neodpovedá. Výdaj používa uložené offline dáta.')
           scheduleNetworkRecovery(recoverNetwork)
         } finally {
           networkRecoveryInFlightRef.current = false
@@ -1481,6 +1481,8 @@ export default function VydajStravyClient({
     recoverNetworkRef.current = recoverNetwork
 
     const handleOnline = () => {
+      clearNetworkRecoveryTimer()
+      networkRecoveryDelayRef.current = NETWORK_RECOVERY_INITIAL_DELAY_MS
       setOnline(false)
       setOfflineNotice('Pripojenie sa overuje. Výdaj môže použiť uložené offline dáta.')
       recoverNetwork()
@@ -1490,15 +1492,18 @@ export default function VydajStravyClient({
       networkRecoveryDelayRef.current = NETWORK_RECOVERY_INITIAL_DELAY_MS
       setOnline(false)
       setOfflineNotice('Offline režim. Výdaj používa dáta uložené v tomto zariadení.')
+      scheduleNetworkRecovery(recoverNetwork)
     }
     const handleResume = () => {
-      if (document.visibilityState !== 'visible' || !navigator.onLine) return
+      if (document.visibilityState !== 'visible') return
       recoverNetwork()
     }
 
     setOnline(navigator.onLine)
     if (navigator.onLine) {
       void syncPendingOfflineEventsInBackground()
+    } else {
+      scheduleNetworkRecovery(recoverNetwork)
     }
 
     window.addEventListener('online', handleOnline)
