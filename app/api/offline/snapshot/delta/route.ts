@@ -160,18 +160,31 @@ async function loadEntitlementsByUserId(userIds: string[], date: string) {
   return map
 }
 
-async function loadIssuedUserIds(userIds: string[], date: string, meal: string) {
+async function loadIssuedRecordsByUserId(userIds: string[], date: string, meal: string) {
   const rows = await fetchRowsByChunks(userIds, idChunk => {
     return supabaseServer
       .from('vydaj_jedal')
-      .select('user_id')
+      .select('id, user_id, issued_at, sposob, hromadny_vydaj_id, registration_group_issue_id')
       .eq('datum', date)
       .eq('typ_jedla', meal)
       .eq('status', 'VYDANE')
       .in('user_id', idChunk)
   })
 
-  return new Set(rows.map((row: any) => row.user_id).filter(Boolean))
+  const recordsByUserId = new Map<string, any[]>()
+  rows.forEach((row: any) => {
+    if (!row.user_id) return
+    const bulkIssueId = row.registration_group_issue_id || row.hromadny_vydaj_id
+    const record = {
+      issuedId: row.id,
+      issuedAt: row.issued_at || '',
+      mode: String(row.sposob || '').toUpperCase() === 'HROMADNE' ? 'BULK' : 'INDIVIDUAL',
+      groupKey: bulkIssueId ? `${row.registration_group_issue_id ? 'registration' : 'group'}:${bulkIssueId}` : undefined
+    }
+    recordsByUserId.set(row.user_id, [...(recordsByUserId.get(row.user_id) || []), record])
+  })
+
+  return recordsByUserId
 }
 
 async function loadRegistrationGroupNamesByUserId(userIds: string[], date: string, usersById: Map<string, any>) {
@@ -520,7 +533,7 @@ export async function GET(req: NextRequest) {
       loadQrCodesByUserId(userIds),
       loadSelectionsByUserId(userIds, date, meal),
       loadEntitlementsByUserId(userIds, date),
-      loadIssuedUserIds(userIds, date, meal)
+      loadIssuedRecordsByUserId(userIds, date, meal)
     ])
 
     const usersById = new Map(users.map((user: any) => [user.id, user]))
@@ -558,8 +571,9 @@ export async function GET(req: NextRequest) {
           mealType: meal,
           issueLocation: 'Hlavné výdajné miesto',
           entitlementStatus: qrCodes.length > 0 ? 'VALID' : 'BLOCKED',
-          issuedStatus: issuedUserIds.has(user.id) ? 'ISSUED' : 'NOT_ISSUED',
-          localIssuedEventId: issuedUserIds.has(user.id) ? 'server-issued' : '',
+          issuedStatus: (issuedUserIds.get(user.id) || []).length > 0 ? 'ISSUED' : 'NOT_ISSUED',
+          localIssuedEventId: (issuedUserIds.get(user.id) || []).length > 0 ? 'server-issued' : '',
+          serverIssuedRecords: issuedUserIds.get(user.id) || [],
           updatedAt: item.updated_at || preparedAt
         }
 
@@ -607,8 +621,9 @@ export async function GET(req: NextRequest) {
           mealType: meal,
           issueLocation: 'Hlavné výdajné miesto',
           entitlementStatus: qrCodes.length > 0 ? 'VALID' : 'BLOCKED',
-          issuedStatus: issuedUserIds.has(user.id) ? 'ISSUED' : 'NOT_ISSUED',
-          localIssuedEventId: issuedUserIds.has(user.id) ? 'server-issued' : '',
+          issuedStatus: (issuedUserIds.get(user.id) || []).length > 0 ? 'ISSUED' : 'NOT_ISSUED',
+          localIssuedEventId: (issuedUserIds.get(user.id) || []).length > 0 ? 'server-issued' : '',
+          serverIssuedRecords: issuedUserIds.get(user.id) || [],
           updatedAt: preparedAt
         }
 

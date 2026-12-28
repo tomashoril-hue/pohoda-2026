@@ -910,20 +910,41 @@ export default function VydajStravyClient({
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       const cachedRows = await listCachedServerIssued(currentDatum, currentTypJedla).catch(() => [])
-      const byMarker = new Map<string, typeof cachedRows>()
+      const cachedIssues = new Map<string, {
+        mode: 'INDIVIDUAL' | 'BULK'
+        issuedAt: string
+        groupKey?: string
+        people: Map<string, (typeof cachedRows)[number]>
+      }>()
+
       cachedRows.forEach(row => {
-        byMarker.set(row.localIssuedEventId, [...(byMarker.get(row.localIssuedEventId) || []), row])
+        const records = row.serverIssuedRecords?.length
+          ? row.serverIssuedRecords
+          : [{
+              issuedId: `legacy:${row.personId}`,
+              issuedAt: row.updatedAt,
+              mode: 'INDIVIDUAL' as const
+            }]
+
+        records.forEach(record => {
+          const issueKey = record.mode === 'BULK' && record.groupKey
+            ? `bulk:${record.groupKey}`
+            : `individual:${record.issuedId}:${row.personId}`
+          const existing = cachedIssues.get(issueKey) || {
+            mode: record.mode,
+            issuedAt: record.issuedAt,
+            groupKey: record.groupKey,
+            people: new Map<string, (typeof cachedRows)[number]>()
+          }
+          existing.people.set(row.personId, row)
+          cachedIssues.set(issueKey, existing)
+        })
       })
 
-      const cachedItems: ScanItem[] = Array.from(byMarker.entries()).map(([marker, rows]) => {
-        const byPerson = new Map<string, (typeof rows)[number]>()
-        rows.forEach(row => {
-          const previous = byPerson.get(row.personId)
-          if (!previous || row.mode === 'GROUP_ISSUE') byPerson.set(row.personId, row)
-        })
-        const people = Array.from(byPerson.values())
+      const cachedItems: ScanItem[] = Array.from(cachedIssues.entries()).flatMap(([issueKey, issue]) => {
+        const people = Array.from(issue.people.values())
         const children: ScanItem[] = people.map(row => ({
-          id: `cached:${marker}:${row.personId}`,
+          id: `cached:${issueKey}:${row.personId}`,
           itemType: 'INDIVIDUAL',
           typJedla: currentTypJedla,
           status: 'ISSUED',
@@ -932,17 +953,19 @@ export default function VydajStravyClient({
           personName: row.fullName || 'Bez mena',
           email: '',
           choice: row.choice,
-          method: 'INDIVIDUALNE',
+          method: issue.mode === 'BULK' ? 'HROMADNE' : 'INDIVIDUALNE',
           groupName: row.registrationGroupName,
-          issuedId: `cached:${marker}:${row.personId}`,
-          issuedAt: row.updatedAt,
+          issuedId: `cached:${issueKey}:${row.personId}`,
+          issuedAt: issue.issuedAt || row.updatedAt,
           personId: row.personId,
           offlineServerIssued: true
         }))
 
-        if (children.length > 1) {
+        if (issue.mode === 'BULK') {
           const first = people[0]
-          const groupName = first?.issueTitle || first?.registrationGroupName || 'Hromadný výdaj'
+          const groupName = first?.mode === 'GROUP_ISSUE'
+            ? first.issueTitle || first.registrationGroupName || 'Hromadný výdaj'
+            : first?.registrationGroupName || 'Hromadný výdaj'
           const summary = children.reduce((counts, child) => {
             const choice = child.choice === 'MASO' || child.choice === 'VEGE' || child.choice === 'DIETA' ? child.choice : 'NEZADANE'
             counts[choice] += 1
@@ -950,7 +973,7 @@ export default function VydajStravyClient({
           }, { MASO: 0, VEGE: 0, DIETA: 0, NEZADANE: 0 })
 
           return {
-            id: `cached:${marker}`,
+            id: `cached:${issueKey}`,
             itemType: 'BULK',
             typJedla: currentTypJedla,
             status: 'ISSUED',
@@ -961,29 +984,15 @@ export default function VydajStravyClient({
             choice: '',
             method: 'HROMADNE',
             groupName,
-            issuedId: `cached:${marker}`,
-            issuedAt: children[0]?.issuedAt || '',
+            issuedId: `cached:${issueKey}`,
+            issuedAt: issue.issuedAt || children[0]?.issuedAt || '',
             summary,
             children,
             offlineServerIssued: true
           }
         }
 
-        return children[0] || {
-          id: `cached:${marker}`,
-          typJedla: currentTypJedla,
-          status: 'ISSUED',
-          tone: 'success',
-          message: 'Vydané',
-          personName: '',
-          email: '',
-          choice: '',
-          method: 'INDIVIDUALNE',
-          groupName: '',
-          issuedId: `cached:${marker}`,
-          issuedAt: '',
-          offlineServerIssued: true
-        }
+        return children
       })
 
       setRecentIssued(cachedItems)
@@ -1880,7 +1889,8 @@ export default function VydajStravyClient({
           mealType: currentTypJedla,
           issueAction,
           bulkIssueId,
-          issuedId: item.issuedId
+          issuedId: item.issuedId,
+          issuedAt: item.issuedAt
         }).catch(() => {
           // Lokálna offline databáza je iba záloha; online výdaj nesmie zlyhať.
         })

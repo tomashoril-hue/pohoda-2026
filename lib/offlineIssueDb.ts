@@ -35,7 +35,15 @@ export type OfflineEntitlement = {
   entitlementStatus: 'VALID' | 'BLOCKED'
   issuedStatus: 'NOT_ISSUED' | 'ISSUED' | 'CANCELLED'
   localIssuedEventId: string
+  serverIssuedRecords?: OfflineCachedIssue[]
   updatedAt: string
+}
+
+export type OfflineCachedIssue = {
+  issuedId: string
+  issuedAt: string
+  mode: 'INDIVIDUAL' | 'BULK'
+  groupKey?: string
 }
 
 export type OfflineServerCancellation = {
@@ -639,7 +647,8 @@ export async function recordServerIssuedInOfflineSnapshot({
   mealType,
   issueAction,
   bulkIssueId,
-  issuedId
+  issuedId,
+  issuedAt
 }: {
   qrCode: string
   mealDate: string
@@ -647,6 +656,7 @@ export async function recordServerIssuedInOfflineSnapshot({
   issueAction?: 'INDIVIDUAL' | 'BULK'
   bulkIssueId?: string
   issuedId?: string
+  issuedAt?: string
 }) {
   const cleanQr = String(qrCode || '').trim()
   if (!cleanQr || !mealDate || !mealType) return false
@@ -687,6 +697,12 @@ export async function recordServerIssuedInOfflineSnapshot({
     : relevantEntitlements
   const marker = `server-issued:${issuedId || Date.now()}`
   const now = new Date().toISOString()
+  const cachedIssue: OfflineCachedIssue = {
+    issuedId: issuedId || marker,
+    issuedAt: issuedAt || now,
+    mode: issueAction === 'BULK' ? 'BULK' : 'INDIVIDUAL',
+    groupKey: issueAction === 'BULK' && normalizedBulkIssueId ? `registration:${normalizedBulkIssueId}` : undefined
+  }
   const writeTx = db.transaction(STORES.entitlements, 'readwrite')
   const entitlementStore = writeTx.objectStore(STORES.entitlements)
 
@@ -697,6 +713,7 @@ export async function recordServerIssuedInOfflineSnapshot({
         ...row,
         issuedStatus: 'ISSUED',
         localIssuedEventId: marker,
+        serverIssuedRecords: [cachedIssue],
         updatedAt: now
       })
     })
