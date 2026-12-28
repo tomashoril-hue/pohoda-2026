@@ -437,20 +437,31 @@ function offlineResultToScanItem(result: OfflineIssueScanResult, typJedla: Meal)
 }
 
 const ONLINE_SCAN_TIMEOUT_MS = 2200
-const NETWORK_RECOVERY_TIMEOUT_MS = 1800
+const NETWORK_RECOVERY_TIMEOUT_MS = 5000
+const OFFLINE_REQUEST_TIMEOUT_MS = 1800
 const NETWORK_RECOVERY_INITIAL_DELAY_MS = 2000
 const NETWORK_RECOVERY_MAX_DELAY_MS = 15000
 
 async function fetchJsonWithTimeout(input: RequestInfo | URL, init: RequestInit, timeoutMs: number) {
   const controller = new AbortController()
-  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs)
-
-  try {
+  let timeoutId = 0
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = window.setTimeout(() => {
+      controller.abort()
+      reject(new Error('Sieťová požiadavka vypršala.'))
+    }, timeoutMs)
+  })
+  const request = (async () => {
     const response = await fetch(input, { ...init, signal: controller.signal })
     const data = await response.json().catch(() => null)
     return { response, data }
+  })()
+
+  try {
+    return await Promise.race([request, timeout])
   } finally {
     window.clearTimeout(timeoutId)
+    controller.abort()
   }
 }
 
@@ -1270,7 +1281,7 @@ export default function VydajStravyClient({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ events })
-        }, NETWORK_RECOVERY_TIMEOUT_MS * 10)
+        }, OFFLINE_REQUEST_TIMEOUT_MS * 10)
 
         if (!response.ok) {
           throw new Error(data?.error || 'Synchronizácia offline výdajov zlyhala.')
@@ -1337,7 +1348,7 @@ export default function VydajStravyClient({
           const { response: deltaResponse, data: deltaData } = await fetchJsonWithTimeout(`/api/offline/snapshot/delta?${deltaParams.toString()}`, {
             method: 'GET',
             cache: 'no-store'
-          }, NETWORK_RECOVERY_TIMEOUT_MS * 6)
+          }, OFFLINE_REQUEST_TIMEOUT_MS * 6)
 
           if (deltaResponse.ok && deltaData?.ok && deltaData.mode === 'no_changes') {
             const time = new Intl.DateTimeFormat('sk-SK', {
@@ -1385,7 +1396,7 @@ export default function VydajStravyClient({
       const { response, data } = await fetchJsonWithTimeout(`/api/offline/snapshot?${params.toString()}`, {
         method: 'GET',
         cache: 'no-store'
-      }, NETWORK_RECOVERY_TIMEOUT_MS * 6)
+      }, OFFLINE_REQUEST_TIMEOUT_MS * 6)
 
       if (!response.ok) {
         throw new Error(data?.error || 'Offline dáta sa nepodarilo obnoviť.')
